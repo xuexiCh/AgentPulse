@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "id": "lime",
+  "zh": "青柠夜色",
+  "en": "Night Lime",
+  "light": false,
+  "bg": "#090B0B",
+  "sidebar": "#0D0F0F",
+  "surface": "#131516",
+  "raised": "#202323",
+  "text": "#F5F6F6",
+  "muted": "#B4BABC",
+  "dim": "#939C9D",
+  "line": "#2D3131",
+  "accent": "#CEFA68",
+  "on_accent": "#172107",
+  "warning": "#FFBF4C",
+  "success": "#65DB97",
+  "palette": [
+    "#CEFA68",
+    "#C4A7FF",
+    "#7DE5BB",
+    "#C7CFD4"
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "id": "day",
+  "zh": "云雾白",
+  "en": "Cloud White",
+  "light": true,
+  "bg": "#F2F5FA",
+  "sidebar": "#EAF0F8",
+  "surface": "#FFFFFF",
+  "raised": "#F7F9FD",
+  "text": "#142339",
+  "muted": "#485C74",
+  "dim": "#586D84",
+  "line": "#D6DEE8",
+  "accent": "#075FC2",
+  "on_accent": "#FFFFFF",
+  "warning": "#985609",
+  "success": "#13835B",
+  "palette": [
+    "#075FC2",
+    "#8050C8",
+    "#007E62",
+    "#60718A"
+  ]
+}

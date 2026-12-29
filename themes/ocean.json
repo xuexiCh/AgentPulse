@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "id": "ocean",
+  "zh": "深海蓝",
+  "en": "Deep Ocean",
+  "light": false,
+  "bg": "#09101B",
+  "sidebar": "#0C1422",
+  "surface": "#111D2C",
+  "raised": "#1E3046",
+  "text": "#F2F7FF",
+  "muted": "#B0C0D8",
+  "dim": "#94A6C0",
+  "line": "#293B51",
+  "accent": "#66DAFE",
+  "on_accent": "#042335",
+  "warning": "#FFBF4C",
+  "success": "#65DB97",
+  "palette": [
+    "#66DAFE",
+    "#B8A3FF",
+    "#6DE3C1",
+    "#C3D0E6"
+  ]
+}
