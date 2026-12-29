@@ -260,7 +260,7 @@ mod tests {
         assert!(v.demo.is_none());
         assert!(v.frame().is_none());
         for i in 0..4 {
-            v.push(Frame::new(i * 1000, 0, vec![]))
+            assert!(v.push(Frame::new(i * 1000, 0, vec![])));
         }
         v.apply(Action::Demo, 0., 0);
         assert!(v.demo.is_none());
@@ -278,11 +278,13 @@ mod tests {
         let mut v = demo_view();
         let d = Demo::new();
         let old = v.domain();
-        v.push(d.frame(v.history.latest_tick() + 1000));
+        let next = v.history.latest_tick() + 1000;
+        assert!(!v.push(d.frame(next)));
+        assert_eq!(v.history.latest_tick(), next);
         assert_eq!(old, v.domain());
         v.pin_at(0.);
         let tick = v.frame().unwrap().tick;
-        v.push(d.frame(tick + 3_601_000));
+        assert!(v.push(d.frame(tick + 3_601_000)));
         assert!(v.limited);
         assert_eq!(v.frame().unwrap().tick, v.history.get(0).tick);
         v.apply(Action::Live, 0., 0);

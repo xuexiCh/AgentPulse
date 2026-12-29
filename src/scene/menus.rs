@@ -235,7 +235,11 @@ impl Scene<'_, '_> {
                 }
                 self.g.label(
                     rect(r.x + 18., r.b() - 32., r.w - 30., 24.),
-                    "AgentPulse   ·   v0.1.0   ·   MIT",
+                    concat!(
+                        "AgentPulse   ·   v",
+                        env!("CARGO_PKG_VERSION"),
+                        "   ·   MIT"
+                    ),
                     13.,
                     t.dim,
                 );

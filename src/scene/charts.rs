@@ -2,7 +2,8 @@ use super::*;
 
 #[derive(Default)]
 pub struct TraceCache {
-    key: Option<(u64, u64, bool)>,
+    pub(super) shell: Option<Shell>,
+    key: Option<(u64, u64, u64, bool)>,
     pub timeline: Vec<(u64, u32)>,
     pub tracks: [Vec<(f32, f32)>; 4],
     pub ceiling: u32,
@@ -11,8 +12,8 @@ pub struct TraceCache {
 }
 impl TraceCache {
     pub(super) fn prepare(&mut self, v: &View) {
-        let (a, b) = v.domain();
-        let key = (a, b, v.demo.is_some());
+        let key = v.trace_key();
+        let (a, b, _, _) = key;
         if self.key == Some(key) {
             return;
         }
@@ -145,19 +146,22 @@ impl Scene<'_, '_> {
         }
         self.g
             .line(plot.x, plot.b(), plot.r(), plot.b(), t.line, 1.);
-        let mut lines = vec![];
-        let mut series = Vec::with_capacity(self.cache.timeline.len());
-        let mut prev = a;
-        for &(tick, value) in &self.cache.timeline {
-            if tick > prev + 2500 {
-                lines.push(std::mem::take(&mut series));
-            }
-            series.push(pt(coord(tick), y(value)));
-            prev = tick;
-        }
-        lines.push(series);
+        let data = &self.cache.timeline;
         self.g.trace(
-            &lines,
+            || {
+                let mut lines = vec![];
+                let mut series = Vec::with_capacity(data.len());
+                let mut prev = a;
+                for &(tick, value) in data {
+                    if tick > prev + 2500 {
+                        lines.push(std::mem::take(&mut series));
+                    }
+                    series.push(pt(coord(tick), y(value)));
+                    prev = tick;
+                }
+                lines.push(series);
+                lines
+            },
             rect(plot.x, top, plot.w, plot.b() - top),
             t.accent,
             self.v.pinned.is_some().then_some(&mut self.cache.layer),

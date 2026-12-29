@@ -216,8 +216,10 @@ impl Tracker {
                 child = parent;
             }
         }
-        let mut rows = Vec::new();
-        let mut next = HashMap::new();
+        // This vector lives in the one-hour ring. Avoid rounding e.g. a
+        // 70-process frame up to 128 elements on every sample.
+        let mut rows = Vec::with_capacity(processes.len());
+        let mut next = HashMap::with_capacity(processes.len());
         for p in &processes {
             let old = self.previous.get(&p.key);
             let parent = lookup

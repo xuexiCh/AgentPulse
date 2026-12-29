@@ -98,6 +98,7 @@ pub struct Renderer {
     write: IDWriteFactory,
     formats: HashMap<Face, IDWriteTextFormat>,
     layouts: HashMap<LayoutId, IDWriteTextLayout>,
+    previous: HashMap<LayoutId, IDWriteTextLayout>,
 }
 impl Renderer {
     pub fn new() -> Result<Self> {
@@ -108,6 +109,7 @@ impl Renderer {
                 write: DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?,
                 formats: HashMap::new(),
                 layouts: HashMap::new(),
+                previous: HashMap::new(),
             })
         }
     }
@@ -136,7 +138,7 @@ impl Renderer {
         let h = D2D1_HWND_RENDER_TARGET_PROPERTIES {
             hwnd: window,
             pixelSize: D2D_SIZE_U { width, height },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            presentOptions: D2D1_PRESENT_OPTIONS_RETAIN_CONTENTS,
         };
         unsafe { self.factory.CreateHwndRenderTarget(&props, &h) }
     }
@@ -193,14 +195,21 @@ impl Renderer {
         if let Some(l) = self.layouts.get(&id) {
             return Ok(l.clone());
         }
-        let font = self.format(f)?;
-        let buf: Vec<_> = s.encode_utf16().collect();
-        let layout = unsafe {
-            self.write
-                .CreateTextLayout(&buf, &font, id.w as f32, id.h as f32)?
+        // Keep the same upper bound of 768 layouts but rotate in halves.
+        // Constant labels stay hot as live CPU/time strings turn over.
+        let layout = if let Some(l) = self.previous.remove(&id) {
+            l
+        } else {
+            let font = self.format(f)?;
+            let buf: Vec<_> = s.encode_utf16().collect();
+            unsafe {
+                self.write
+                    .CreateTextLayout(&buf, &font, id.w as f32, id.h as f32)?
+            }
         };
-        if self.layouts.len() >= 768 {
-            self.layouts.clear()
+        if self.layouts.len() >= 384 {
+            self.previous.clear();
+            std::mem::swap(&mut self.previous, &mut self.layouts);
         }
         self.layouts.insert(id, layout.clone());
         Ok(layout)
@@ -414,13 +423,14 @@ impl<'a> Canvas<'a> {
     }
     pub fn trace(
         &mut self,
-        segments: &[Vec<Point>],
+        segments: impl FnOnce() -> Vec<Vec<Point>>,
         area: Rect,
         color: Color,
         layer: Option<&mut Option<PlotLayer>>,
     ) {
+        let lines = std::cell::LazyCell::new(segments);
         let draw = |canvas: &Canvas<'_>, offset: Option<Point>| {
-            for s in segments {
+            for s in lines.iter() {
                 if let Some(o) = offset {
                     let points = s
                         .iter()

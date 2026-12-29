@@ -58,7 +58,12 @@ impl Surface {
         }
         let (w, h) = (r.right as u32, r.bottom as u32);
         let dpi = unsafe { GetDpiForWindow(hwnd) };
-        self.scale = scale_for(w as f32, h as f32, dpi as f32);
+        let scale = scale_for(w as f32, h as f32, dpi as f32);
+        // Resize discards the retained buffer, even at an unchanged DIP size.
+        if self.size != (w, h) || self.scale != scale {
+            self.trace = TraceCache::default();
+        }
+        self.scale = scale;
         let logical_dpi = self.scale * 96.;
         if self.renderer.is_none() {
             self.renderer = Some(Renderer::new()?)

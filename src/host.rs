@@ -387,27 +387,30 @@ fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         SAMPLE => {
             let redraw = state(|a| {
                 let frames = a.worker.drain();
-                let n = frames.len();
                 if a.view.demo.is_some() {
                     return false;
                 }
+                let mut dirty = false;
                 for f in frames {
-                    a.view.push(f)
+                    dirty |= a.view.push(f);
                 }
-                n > 0
+                dirty
             });
             if redraw == Some(true) {
                 repaint(hwnd)
             }
         }
         WM_TIMER if w.0 == DEMO_TIMER => {
-            state(|a| {
+            let redraw = state(|a| {
                 if let Some(d) = &a.view.demo {
                     let f = d.frame(a.view.history.latest_tick() + 1000);
-                    a.view.push(f)
+                    return a.view.push(f);
                 }
+                false
             });
-            repaint(hwnd);
+            if redraw == Some(true) {
+                repaint(hwnd);
+            }
         }
         WM_LBUTTONDOWN => {
             let p = xy(l);

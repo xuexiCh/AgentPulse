@@ -1,6 +1,6 @@
 # AgentPulse
 
-**简体中文** · [English](README.md) · [Windows x64 预览版](https://github.com/xuexiCh/AgentPulse/releases/tag/v0.1.0) · [MIT 许可证](LICENSE)
+**简体中文** · [English](README.md) · [Windows x64 预览版](https://github.com/xuexiCh/AgentPulse/releases/tag/v0.1.1) · [MIT 许可证](LICENSE)
 
 **刚才风扇突然响了，是哪个编程助手在占 CPU？** 拖回峰值那一秒，就能看到当时的进程树、CPU 和专用工作集。AgentPulse 在 Windows 本机运行，支持识别 Codex、Claude Code、Cursor 和 OpenCode。
 
@@ -10,7 +10,7 @@
 
 ## 一分钟上手
 
-1. [下载便携压缩包](https://github.com/xuexiCh/AgentPulse/releases/download/v0.1.0/AgentPulse-v0.1.0-windows-x64.zip)并解压。预览版尚未签名，建议使用已更新的 Windows 11 x64。无需安装、管理员权限、账号或 API 密钥。
+1. [下载便携压缩包](https://github.com/xuexiCh/AgentPulse/releases/download/v0.1.1/AgentPulse-v0.1.1-windows-x64.zip)并解压。预览版尚未签名，建议使用已更新的 Windows 11 x64。无需安装、管理员权限、账号或 API 密钥。
 2. 双击 `AgentPulse.exe` 开始监控。首次采样会建立 CPU 基线。如果列表为空，可以启动一个支持的编程助手。
 3. 拖动 CPU 曲线或下方活动轨道，选中进程，按 **P** 定位它在当前时间范围内的峰值。按**空格**返回实时。回看历史时，后台仍在采样。
 4. 最小化后默认在系统托盘继续采样。单击托盘图标恢复，右键可以退出。关闭主窗口会退出程序并清空本次记录。

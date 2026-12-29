@@ -186,6 +186,12 @@ fn run_for(hwnd: HWND, secs: u64, paint_view: bool, report: &mut String) -> Resu
     require(ticks >= secs.saturating_sub(2), "sampler stalled")
 }
 fn check(hwnd: HWND, report: &mut String) -> Result<()> {
+    let tray = std::env::args().any(|s| s == "--check-tray");
+    let secs = std::env::var("AGENTPULSE_VERIFY_SECONDS")
+        .ok()
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(15)
+        .clamp(15, 600);
     let start = Instant::now();
     paint(hwnd)?;
     writeln!(
@@ -196,26 +202,45 @@ fn check(hwnd: HWND, report: &mut String) -> Result<()> {
     .unwrap();
     if state(|a| a.view.demo.is_some()) == Some(true) {
         interactions(hwnd, report)?;
+        if tray {
+            require(state(|a| a.tray.add()) == Some(true), "tray registration")?;
+            state(|a| a.tray.remove());
+            writeln!(report, "tray registration ok").unwrap();
+        }
     } else {
         run_for(hwnd, 3, true, report)?;
-        run_for(hwnd, 15, true, report)?;
-        state(App::suspend);
-        run_for(hwnd, 15, false, report)?;
-        state(|a| a.suspended = false);
+        run_for(hwnd, secs, true, report)?;
+        let at = state(|a| a.view.history.latest_tick()).unwrap();
+        if tray {
+            perform(hwnd, Effect::Tray);
+            require(
+                state(|a| a.suspended && a.tray.active) == Some(true),
+                "tray transition",
+            )?;
+        } else {
+            state(App::suspend);
+        }
+        run_for(hwnd, secs, false, report)?;
+        state(|a| {
+            a.tray.remove();
+            a.suspended = false;
+        });
         paint(hwnd)?;
+        let elapsed = state(|a| a.view.history.latest_tick().saturating_sub(at)).unwrap();
+        writeln!(
+            report,
+            "tray={tray} history advanced {elapsed} ms, rendering resumed"
+        )
+        .unwrap();
+        require(elapsed >= (secs - 2) * 1000, "sampling paused while hidden")?;
         require(
-            state(|a| a.view.history.len() >= 28) == Some(true),
+            state(|a| a.view.history.len() >= (secs * 2 - 2) as usize) == Some(true),
             "history across suspend",
         )?;
         require(
             state(|a| a.view.frame().is_some_and(|f| !f.error)) == Some(true),
             "process snapshot",
         )?;
-    }
-    if std::env::args().any(|s| s == "--check-tray") {
-        require(state(|a| a.tray.add()) == Some(true), "tray registration")?;
-        state(|a| a.tray.remove());
-        writeln!(report, "tray registration ok").unwrap();
     }
     let bytes = state(|a| a.view.history.details_bytes()).unwrap();
     writeln!(report, "history detail budget used: {bytes} bytes").unwrap();

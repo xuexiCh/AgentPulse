@@ -196,7 +196,21 @@ impl View {
             self.selected = Some(Selection::Pid(Demo::play()));
         }
     }
-    pub fn push(&mut self, frame: Frame) {
+    /// The visible interval can change even when the cursor is pinned, e.g.
+    /// after an old sample is evicted or detailed readings are compacted.
+    pub fn trace_key(&self) -> (u64, u64, u64, bool) {
+        let (a, b) = self.domain();
+        (
+            a,
+            b,
+            self.history.detail_floor().clamp(a, b.saturating_add(1)),
+            self.demo.is_some(),
+        )
+    }
+    /// Keep collecting in the background. Return whether new data affects
+    /// the displayed frame or an on-screen chart.
+    pub fn push(&mut self, frame: Frame) -> bool {
+        let before = self.pinned.map(|_| self.trace_key());
         if self.page == Page::Processes
             && self.pinned.is_none()
             && self
@@ -223,6 +237,7 @@ impl View {
             self.expanded
                 .retain(|s| matches!(s, Selection::Group(_)) || f.usage(*s).is_some());
         }
+        before.is_none_or(|key| key != self.trace_key())
     }
     pub fn frame(&self) -> Option<&Frame> {
         if self.history.len() == 0 {

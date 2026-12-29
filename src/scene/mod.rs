@@ -15,6 +15,29 @@ const PAD: f32 = 19.;
 const GAP: f32 = 15.;
 const R: f32 = 17.;
 
+/// The title bar and navigation survive a present. Reuse them only when all
+/// of their inputs match. A popup invalidates the underlying area on close.
+#[derive(PartialEq)]
+struct ShellKey {
+    size: (f32, f32),
+    theme: usize,
+    zh: bool,
+    compact: bool,
+    demo: bool,
+    page: Page,
+    selected_range: u64,
+    live: bool,
+    alerts: usize,
+    hover: Option<Action>,
+    query: String,
+    searching: bool,
+}
+struct Shell {
+    key: ShellKey,
+    zones: Vec<(Rect, Action)>,
+    clock: Rect,
+}
+
 #[derive(Default)]
 pub struct Hits {
     zones: Vec<(Rect, Action)>,
@@ -95,12 +118,43 @@ pub fn draw(
         compact,
         cache,
     };
-    s.g.clear(s.t.bg);
-    s.header();
-    s.sidebar();
     let x = nav + PAD;
     let y = BAR + 78.;
     let width = w - x - PAD;
+    let key = ShellKey {
+        size,
+        theme: view.current,
+        zh: view.zh(),
+        compact,
+        demo: view.demo.is_some(),
+        page: view.page,
+        selected_range: view.span,
+        live: view.pinned.is_none(),
+        alerts: view.frame().map_or(0, |f| f.alerts),
+        hover,
+        query: view.search.clone(),
+        searching: view.searching,
+    };
+    if view.pop.is_none()
+        && let Some(shell) = &s.cache.shell
+        && shell.key == key
+    {
+        s.hits.zones.clone_from(&shell.zones);
+        let clock = shell.clock;
+        // Clear into the margins so antialiased card edges cannot accumulate.
+        s.g.fill(rect(x - 5., y - 5., width + 10., h - y + 5.), 0., s.t.bg);
+        s.g.fill(clock.inset(-2.), 0., s.t.bg);
+        s.clock(clock);
+    } else {
+        s.g.clear(s.t.bg);
+        let clock = s.header();
+        s.sidebar();
+        s.cache.shell = view.pop.is_none().then(|| Shell {
+            key,
+            zones: s.hits.zones.clone(),
+            clock,
+        });
+    }
     let content = h - y - 82.;
     let upper = (content * 0.44).round().max(213.);
     let rhs = (w * 0.25).clamp(285., 445.);
@@ -202,7 +256,7 @@ impl Scene<'_, '_> {
             Left,
         );
     }
-    fn header(&mut self) {
+    fn header(&mut self) -> Rect {
         let t = self.t;
         let w = self.w;
         self.g.fade(
@@ -346,32 +400,8 @@ impl Scene<'_, '_> {
         };
         self.g
             .text(rect(x + 2., BAR, tw, 78.), title, 31., true, t.text, Left);
-        let at = self
-            .v
-            .frame()
-            .map(|f| clock_string(f.clock, true))
-            .unwrap_or_else(|| "—".into());
         let clock = rect(x + tw + 6., BAR + 23., 124., 32.);
-        self.g.fill(clock, 16., t.raised);
-        self.g
-            .arc(pt(clock.x + 20., clock.cy()), 7.6, 0., 1., t.muted, 1.4);
-        self.g.path(
-            &[
-                pt(clock.x + 20., clock.cy() - 4.),
-                pt(clock.x + 20., clock.cy()),
-                pt(clock.x + 23.5, clock.cy() + 2.),
-            ],
-            t.muted,
-            1.4,
-        );
-        self.g.text(
-            rect(clock.x + 38., clock.y, 84., clock.h),
-            &at,
-            16.,
-            true,
-            t.text,
-            Left,
-        );
+        self.clock(clock);
         let live = self.v.pinned.is_none();
         let b = rect(w - PAD - 143., BAR + 19., 143., 40.);
         self.button(
@@ -418,6 +448,35 @@ impl Scene<'_, '_> {
                 Center,
             )
         }
+        clock
+    }
+    fn clock(&mut self, clock: Rect) {
+        let t = self.t;
+        let at = self
+            .v
+            .frame()
+            .map(|f| clock_string(f.clock, true))
+            .unwrap_or_else(|| "—".into());
+        self.g.fill(clock, 16., t.raised);
+        self.g
+            .arc(pt(clock.x + 20., clock.cy()), 7.6, 0., 1., t.muted, 1.4);
+        self.g.path(
+            &[
+                pt(clock.x + 20., clock.cy() - 4.),
+                pt(clock.x + 20., clock.cy()),
+                pt(clock.x + 23.5, clock.cy() + 2.),
+            ],
+            t.muted,
+            1.4,
+        );
+        self.g.text(
+            rect(clock.x + 38., clock.y, 84., clock.h),
+            &at,
+            16.,
+            true,
+            t.text,
+            Left,
+        );
     }
     fn sidebar(&mut self) {
         let t = self.t;

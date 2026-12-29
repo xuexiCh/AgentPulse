@@ -30,6 +30,10 @@ impl History {
     pub fn latest_tick(&self) -> u64 {
         self.last().map_or(0, |f| f.tick)
     }
+    /// Details before this tick have been dropped to respect the memory cap.
+    pub fn detail_floor(&self) -> u64 {
+        self.series.get(self.reduced).map_or(0, |f| f.tick)
+    }
     fn charge(f: &Frame) -> usize {
         // Include per-sample slack for shared metadata and strings.
         f.rows.capacity() * (std::mem::size_of::<crate::model::Reading>() + 24)

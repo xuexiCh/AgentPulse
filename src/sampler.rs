@@ -1,4 +1,7 @@
 //! One background owner of all OS queries. No process mutation or elevation.
+#[cfg(test)]
+mod bench;
+mod discovery;
 use crate::{
     detect::{self, Label, Process, Tracker},
     model::{Frame, Key},
@@ -260,6 +263,7 @@ impl Retry {
     }
 }
 pub struct Sampler {
+    directory: discovery::Directory,
     tracker: Tracker,
     logical: u32,
     labels: HashMap<Key, Label>,
@@ -281,6 +285,7 @@ impl Sampler {
     pub fn new() -> Self {
         let logical = unsafe { GetActiveProcessorCount(0xffff) }.max(1);
         Self {
+            directory: discovery::Directory::new(),
             tracker: Tracker::default(),
             logical,
             labels: HashMap::new(),
@@ -294,7 +299,7 @@ impl Sampler {
     pub fn sample(&mut self, labels: bool) -> Frame {
         let tick = self.start.elapsed().as_millis() as u64;
         let wall = clock();
-        let Ok(basics) = list() else {
+        let Ok(basics) = self.directory.list() else {
             let mut f = Frame::new(tick, wall, vec![]);
             f.error = true;
             return f;
@@ -310,9 +315,9 @@ impl Sampler {
                 queue.push_back(i)
             }
         }
-        let mut visited = HashSet::new();
-        let mut current = HashSet::new();
-        let mut rows = Vec::new();
+        let mut visited = HashSet::with_capacity(prior.len());
+        let mut current = HashSet::with_capacity(prior.len());
+        let mut rows = Vec::with_capacity(prior.len());
         let mut new = Vec::new();
         let mut denied = 0;
         while let Some(i) = queue.pop_front() {
@@ -336,18 +341,20 @@ impl Sampler {
             };
             let key = Key { pid: b.pid, born };
             current.insert(key);
-            let mut label = detect::classify(&b.exe, &[]);
-            if labels && (label.agent.is_some() || detect::interpreter(&b.exe)) {
-                if let Some(last) = self.labels.get(&key) {
-                    label = last.clone()
-                } else if new.len() < 24
-                    && self
-                        .unavailable
-                        .get(&key)
-                        .is_none_or(|retry| tick >= retry.next)
-                {
-                    new.push((key, b.exe.clone()))
-                }
+            let cached = self.labels.get(&key).filter(|_| labels);
+            let label = cached
+                .cloned()
+                .unwrap_or_else(|| detect::classify(&b.exe, &[]));
+            if labels
+                && cached.is_none()
+                && new.len() < 24
+                && (label.agent.is_some() || detect::interpreter(&b.exe))
+                && self
+                    .unavailable
+                    .get(&key)
+                    .is_none_or(|retry| tick >= retry.next)
+            {
+                new.push((key, b.exe.clone()))
             }
             rows.push(Process {
                 key,
@@ -370,7 +377,9 @@ impl Sampler {
             }
             self.connect_after = tick + 30_000;
         }
-        if let Some(wmi) = &self.wmi {
+        if !new.is_empty()
+            && let Some(wmi) = &self.wmi
+        {
             if wmi.fetch(&new, &mut self.labels).is_err() {
                 self.wmi = None;
                 self.connect_after = tick + 5000;
