@@ -1,11 +1,13 @@
 mod charts;
+mod icons;
+mod interaction;
 mod menus;
 mod table;
 use crate::{
     draw::{Align::*, Canvas, Point, Rect, pt, rect},
     model::*,
     theme::{Color, Theme},
-    view::{Action, Filter, Page, Pop, Row, Sort, View},
+    view::{Action, Edit, Filter, Jump, Notice, Page, Pop, Row, Sort, View},
 };
 pub use charts::TraceCache;
 use std::collections::HashMap;
@@ -27,15 +29,20 @@ struct ShellKey {
     page: Page,
     selected_range: u64,
     live: bool,
+    maximized: bool,
     alerts: usize,
     hover: Option<Action>,
     query: String,
     searching: bool,
+    edit: Edit,
+    back: bool,
+    has_samples: bool,
 }
 struct Shell {
     key: ShellKey,
     zones: Vec<(Rect, Action)>,
     clock: Rect,
+    text_stops: Vec<(f32, usize)>,
 }
 
 #[derive(Default)]
@@ -44,13 +51,45 @@ pub struct Hits {
     pub plot: Rect,
     pub table: Rect,
     pub max_scroll: usize,
+    scroll: usize,
+    text_stops: Vec<(f32, usize)>,
     pub popup: Option<Rect>,
     pub bar: f32,
     pub thumb: Rect,
+    ring: Option<charts::Ring>,
 }
 impl Hits {
+    pub fn menu_step(&self, current: Option<Action>, dir: i32) -> Option<Action> {
+        let items: Vec<_> = self
+            .zones
+            .iter()
+            .filter_map(|(_, a)| (*a != Action::ClosePopup).then_some(*a))
+            .collect();
+        if self.popup.is_none() || items.is_empty() {
+            return None;
+        }
+        let index = items
+            .iter()
+            .position(|a| Some(*a) == current)
+            .map_or(if dir < 0 { items.len() - 1 } else { 0 }, |i| {
+                (i as i32 + dir).rem_euclid(items.len() as i32) as usize
+            });
+        Some(items[index])
+    }
+    pub fn text_index(&self, x: f32) -> Option<usize> {
+        self.text_stops
+            .iter()
+            .min_by(|a, b| (x - a.0).abs().total_cmp(&(x - b.0).abs()))
+            .map(|p| p.1)
+    }
     #[cfg(feature = "capture")]
     pub fn center(&self, action: Action) -> Option<Point> {
+        if self.popup.is_none()
+            && let Action::Inspect(agent) = action
+            && let Some(p) = self.ring.as_ref().and_then(|r| r.midpoint(agent))
+        {
+            return Some(p);
+        }
         self.zones
             .iter()
             .rev()
@@ -60,6 +99,11 @@ impl Hits {
     pub fn at(&self, p: Point) -> Option<Action> {
         if self.popup.is_some_and(|r| !r.contains(p)) {
             return Some(Action::ClosePopup);
+        }
+        if self.popup.is_none()
+            && let Some(agent) = self.ring.as_ref().and_then(|r| r.agent_at(p))
+        {
+            return Some(Action::Inspect(agent));
         }
         self.zones
             .iter()
@@ -78,6 +122,7 @@ struct Scene<'c, 'a> {
     t: &'c Theme,
     hits: Hits,
     hover: Option<Action>,
+    clipped_name: Option<(Rect, &'c str)>,
     w: f32,
     h: f32,
     nav: f32,
@@ -95,9 +140,12 @@ pub fn draw(
     let (w, h) = size;
     let rows = view.rows();
     if !rows.iter().any(|r| Some(r.sel) == view.selected) {
-        view.selected = rows.first().map(|r| r.sel)
+        view.selected = rows
+            .iter()
+            .find(|r| view.search.is_empty() || matches!(r.sel, Selection::Pid(_)))
+            .map(|r| r.sel)
     }
-    let compact = view.compact_nav || w < 1190.;
+    let compact = view.compact_nav.unwrap_or(w < 1190.);
     let nav = if compact {
         66.
     } else {
@@ -106,12 +154,18 @@ pub fn draw(
     let mut s = Scene {
         g,
         v: view,
-        t: view.theme(),
+        t: match (view.pop, hover) {
+            (Some(Pop::Theme), Some(Action::Theme(i))) => {
+                view.themes.get(i).unwrap_or_else(|| view.theme())
+            }
+            _ => view.theme(),
+        },
         hits: Hits {
             bar: BAR,
             ..Hits::default()
         },
         hover,
+        clipped_name: None,
         w,
         h,
         nav,
@@ -130,16 +184,22 @@ pub fn draw(
         page: view.page,
         selected_range: view.span,
         live: view.pinned.is_none(),
+        maximized: view.maximized,
         alerts: view.frame().map_or(0, |f| f.alerts),
         hover,
         query: view.search.clone(),
         searching: view.searching,
+        edit: view.edit,
+        back: view.back.is_some(),
+        has_samples: view.history.len() > 1,
     };
-    if view.pop.is_none()
+    let retain = view.pop.is_none() && view.motion.is_none() && view.pressed.is_none();
+    if retain
         && let Some(shell) = &s.cache.shell
         && shell.key == key
     {
         s.hits.zones.clone_from(&shell.zones);
+        s.hits.text_stops.clone_from(&shell.text_stops);
         let clock = shell.clock;
         // Clear into the margins so antialiased card edges cannot accumulate.
         s.g.fill(rect(x - 5., y - 5., width + 10., h - y + 5.), 0., s.t.bg);
@@ -149,10 +209,11 @@ pub fn draw(
         s.g.clear(s.t.bg);
         let clock = s.header();
         s.sidebar();
-        s.cache.shell = view.pop.is_none().then(|| Shell {
+        s.cache.shell = retain.then(|| Shell {
             key,
             zones: s.hits.zones.clone(),
             clock,
+            text_stops: s.hits.text_stops.clone(),
         });
     }
     let content = h - y - 82.;
@@ -162,7 +223,7 @@ pub fn draw(
     let bottom = rect(x, y + upper + GAP, width, content - upper - GAP);
     s.cache.prepare(view);
     s.timeline(rect(x, y, lhs, upper));
-    s.memory(rect(x + lhs + GAP, y, rhs, upper));
+    s.memory(rect(x + lhs + GAP, y, rhs, upper), &rows);
     let detail = view.show_details && view.selected.is_some();
     s.processes(
         Rect {
@@ -178,12 +239,22 @@ pub fn draw(
             ..bottom
         })
     }
-    s.footer(rect(x, h - 64., width, 46.));
+    s.footer(rect(x, h - 64., width, 46.), &rows);
     if let Some(pop) = view.pop {
+        s.t = view.theme();
         s.popup(pop)
+    } else if view.hint_ready && view.pressed.is_none() {
+        s.hint(y)
+    }
+    if let Some(action) = view.pressed
+        && Some(action) == hover
+        && let Some((b, _)) = s.hits.zones.iter().find(|(_, a)| *a == action)
+    {
+        s.g.border_stroke(b.inset(1.), 7., s.t.accent.mix(s.t.text, 0.18), 1.45);
     }
     let hits = s.hits;
-    view.scroll = view.scroll.min(hits.max_scroll);
+    view.scroll = hits.scroll;
+    view.reveal = false;
     hits
 }
 
@@ -207,6 +278,12 @@ impl Scene<'_, '_> {
         self.zone(r, a);
         self.over(r, a);
         self.g.glyph(r, ch, 17., self.t.muted)
+    }
+    fn keycap(&mut self, r: Rect, key: &str) {
+        let t = self.t;
+        self.g.fill(r, 5., t.surface.mix(t.text, 0.055));
+        self.g.border(r, 5., t.line.mix(t.text, 0.065));
+        self.g.text(r, key, 12.5, true, t.muted, Center);
     }
     fn button(&mut self, r: Rect, label: &str, ico: char, a: Action, solid: bool) {
         let t = self.t;
@@ -241,20 +318,42 @@ impl Scene<'_, '_> {
                 },
             )
         }
-        let label_w = label
-            .chars()
-            .map(|ch| if ch.is_ascii() { 8.1 } else { 16. })
-            .sum::<f32>();
-        let left = (r.cx() - (label_w + 25.) * 0.5).max(r.x + 6.);
-        self.g.glyph(rect(left, r.y, 20., r.h), ico, 15., c);
+        let size = if r.h < 34. { 14.5 } else { 15.5 };
+        let label_w = self.g.width(label, size, true);
+        let left = (r.cx() - (label_w + 25.) * 0.5).max(r.x + 5.);
+        let cx = left + 8.;
+        let cy = r.cy();
+        match a {
+            Action::Live if self.v.pinned.is_some() => self.g.polygon(
+                &[pt(cx - 4., cy - 7.), pt(cx + 7., cy), pt(cx - 4., cy + 7.)],
+                c,
+            ),
+            Action::Live => {
+                for dx in [-4.5, 1.5] {
+                    self.g.fill(rect(cx + dx, cy - 6., 3., 12.), 0.8, c)
+                }
+            }
+            Action::Peak => {
+                self.g.arc(pt(cx, cy), 6., 0., 1., c, 1.45);
+                self.g.circle(cx, cy, 2.5, c);
+                for d in [-1., 1.] {
+                    self.g.line(cx + d * 5.6, cy, cx + d * 9., cy, c, 1.35);
+                    self.g.line(cx, cy + d * 5.6, cx, cy + d * 9., c, 1.35)
+                }
+            }
+            _ => self.g.glyph(rect(left, r.y, 18., r.h), ico, 14., c),
+        }
         self.g.text(
-            rect(left + 24., r.y, r.r() - left - 28., r.h),
+            rect(left + 24., r.y - 0.5, r.r() - left - 27., r.h),
             label,
-            16.,
-            solid,
+            size,
+            true,
             c,
             Left,
         );
+        if a == Action::Peak && r.w > label_w + 124. {
+            self.keycap(rect(r.r() - 33., r.cy() - 10., 22., 20.), "P");
+        }
     }
     fn header(&mut self) -> Rect {
         let t = self.t;
@@ -270,28 +369,36 @@ impl Scene<'_, '_> {
             t.sidebar,
         );
         self.g.line(0., BAR - 0.5, w, BAR - 0.5, t.line, 1.);
-        let wave = [
-            (0., 4.),
-            (6., 4.),
-            (11., -10.),
-            (20., 10.),
-            (25., -3.),
-            (32., -3.),
-        ];
-        let pts = wave.map(|(x, y)| pt(x + 22., y + 27.));
-        self.g.path(&pts, t.accent, 4.);
+        let pts = [
+            (0., 3.),
+            (6., 3.),
+            (11.5, -9.),
+            (20., 9.),
+            (25.5, -3.),
+            (31., -3.),
+        ]
+        .map(|(x, y)| pt(21. + x, 27. + y));
+        for pair in pts.windows(2) {
+            self.g
+                .line(pair[0].x, pair[0].y, pair[1].x, pair[1].y, t.accent, 4.25);
+        }
         for p in pts {
-            self.g.circle(p.x, p.y, 2., t.accent)
+            self.g.circle(p.x, p.y, 2.125, t.accent)
         }
         self.g.text(
-            rect(64., 0., 151., BAR),
+            rect(62., -1., 149., BAR),
             "AgentPulse",
             23.,
             true,
             t.text,
             Left,
         );
-        let search = rect(w * 0.32, 9., w * 0.34, BAR - 18.);
+        let sw = (w * 0.35).min(612.);
+        let search = rect(((w - sw) * 0.5).min(w - sw - 365.), 9., sw, BAR - 18.);
+        if self.v.searching {
+            self.g
+                .fill(search.inset(-2.), 12., t.sidebar.mix(t.accent, 0.16));
+        }
         self.g.fill(search, 10., t.surface);
         self.g.border(
             search,
@@ -299,7 +406,14 @@ impl Scene<'_, '_> {
             if self.v.searching {
                 t.accent
             } else {
-                t.line.mix(t.text, 0.12)
+                t.line.mix(
+                    t.text,
+                    if self.hover == Some(Action::Search) {
+                        0.32
+                    } else {
+                        0.075
+                    },
+                )
             },
         );
         self.zone(search, Action::Search);
@@ -309,50 +423,73 @@ impl Scene<'_, '_> {
             15.,
             t.muted,
         );
-        let no_text = self.v.search.is_empty();
-        let label = if self.v.searching {
-            format!("{}│", self.v.search)
-        } else if no_text {
-            self.tr("搜索进程、PID 或项目", "Search processes, PID or project")
-                .into()
-        } else {
-            self.v.search.clone()
-        };
-        self.g.label(
-            rect(search.x + 42., search.y, search.w - 110., search.h),
-            &label,
-            15.,
-            if no_text { t.dim } else { t.text },
+        let empty = self.v.search.is_empty();
+        let search_label = rect(
+            search.x + 39.,
+            search.y,
+            search.w - if empty { 113. } else { 82. },
+            search.h,
         );
-        if no_text {
-            let k = rect(search.r() - 62., search.y + 6., 53., search.h - 12.);
-            self.g.border(k, 5., t.line);
-            self.g.text(k, "Ctrl K", 13., false, t.muted, Center);
+        if empty {
+            self.g.label(
+                search_label,
+                self.tr("搜索进程、PID 或项目", "Search processes, PID or project"),
+                14.5,
+                if self.v.searching { t.dim } else { t.muted },
+            );
+            let key = rect(search.r() - 61., search.y + 7., 51., search.h - 14.);
+            self.keycap(key, "Ctrl K");
         } else {
+            self.search_text(search_label);
             self.ic(
                 rect(search.r() - 35., search.y + 2., 32., 32.),
                 '\u{e711}',
                 Action::Clear,
+            );
+        }
+        if empty && self.v.searching {
+            self.g.line(
+                search_label.x - 2.,
+                search.cy() - 8.,
+                search_label.x - 2.,
+                search.cy() + 8.,
+                t.accent,
+                1.25,
             )
         }
         let demo = self.v.demo.is_some();
-        let mode = rect(w - 335., 10., 112., 34.);
-        self.zone(mode, Action::Demo);
-        self.over(mode, Action::Demo);
         let c = if demo { t.warning } else { t.success };
-        self.g.circle(mode.x + 14., mode.cy(), 4., c);
-        self.g.text(
-            rect(mode.x + 25., mode.y, mode.w - 26., mode.h),
-            if demo {
-                self.tr("演示模式", "Demo mode")
-            } else {
-                self.tr("本机监控", "Local mode")
-            },
+        let label = if demo {
+            self.tr("演示模式", "Demo mode")
+        } else {
+            self.tr("本机监控", "Local mode")
+        };
+        let mw = self.g.width(label, 13.5, true) + 36.;
+        let mode = rect(w - 232. - mw, 13., mw, 28.);
+        self.zone(mode, Action::Demo);
+        self.g.fill(
+            mode,
             14.,
+            t.sidebar.mix(
+                c,
+                if self.hover == Some(Action::Demo) {
+                    0.18
+                } else {
+                    0.082
+                },
+            ),
+        );
+        self.g.circle(mode.x + 15., mode.cy(), 3.4, c);
+        self.g.text(
+            rect(mode.x + 24., mode.y - 0.5, mode.w - 28., mode.h),
+            label,
+            13.5,
             true,
             c,
             Left,
         );
+        self.g
+            .line(w - 142.5, 17., w - 142.5, BAR - 17., t.line, 1.);
         self.ic(
             rect(w - 220., 8., 36., 38.),
             '\u{e897}',
@@ -361,7 +498,14 @@ impl Scene<'_, '_> {
         self.ic(rect(w - 180., 8., 36., 38.), '\u{e896}', Action::Tray);
         for (i, (a, ic)) in [
             (Action::Minimize, '\u{e921}'),
-            (Action::Maximize, '\u{e922}'),
+            (
+                Action::Maximize,
+                if self.v.maximized {
+                    '\u{e923}'
+                } else {
+                    '\u{e922}'
+                },
+            ),
             (Action::Close, '\u{e8bb}'),
         ]
         .into_iter()
@@ -388,19 +532,16 @@ impl Scene<'_, '_> {
         let x = self.nav + PAD;
         let zh = self.v.zh();
         let title = self.v.page.label(zh);
-        let tw = if zh {
-            title.chars().count() as f32 * 32. + 10.
-        } else {
-            match self.v.page {
-                Page::Overview | Page::Processes => 155.,
-                Page::History => 138.,
-                Page::Mcp => 196.,
-                Page::Diagnostics => 184.,
-            }
-        };
-        self.g
-            .text(rect(x + 2., BAR, tw, 78.), title, 31., true, t.text, Left);
-        let clock = rect(x + tw + 6., BAR + 23., 124., 32.);
+        let tw = self.g.width(title, 29., true) + 3.;
+        self.g.text(
+            rect(x + 1., BAR - 1., tw, 78.),
+            title,
+            29.,
+            true,
+            t.text,
+            Left,
+        );
+        let clock = rect(x + tw + 14., BAR + 24., 110., 30.);
         self.clock(clock);
         let live = self.v.pinned.is_none();
         let b = rect(w - PAD - 143., BAR + 19., 143., 40.);
@@ -415,9 +556,23 @@ impl Scene<'_, '_> {
             Action::Live,
             true,
         );
-        let range = rect(b.x - 301., b.y, 285., b.h);
+        let range = rect(b.x - 277., b.y, 262., b.h);
+        self.time_controls(clock, range.x - 8.);
         self.g.fill(range, 21., t.surface);
         self.g.border(range, 21., t.line);
+        let (_, range_position) = self.v.slider_positions();
+        let thumb = rect(
+            range.x + 4. + 85. * range_position,
+            range.y + 4.,
+            84.,
+            range.h - 8.,
+        );
+        self.g.fill(
+            thumb,
+            17.,
+            t.selected(t.surface)
+                .mix(t.accent, if t.light { 0.04 } else { 0.045 }),
+        );
         for (i, (s, cn, en)) in [
             (60_000, "1 分钟", "1 min"),
             (900_000, "15 分钟", "15 min"),
@@ -427,16 +582,14 @@ impl Scene<'_, '_> {
         .enumerate()
         {
             let rr = rect(
-                range.x + 5. + i as f32 * 92.,
+                range.x + 4. + i as f32 * 85.,
                 range.y + 4.,
-                91.,
+                84.,
                 range.h - 8.,
             );
             let active = self.v.span == *s;
             self.zone(rr, Action::Range(*s));
-            if active {
-                self.g.fill(rr, 18., t.accent)
-            } else if self.hover == Some(Action::Range(*s)) {
+            if !active && self.hover == Some(Action::Range(*s)) && self.v.motion.is_none() {
                 self.g.fill(rr, 18., t.raised)
             }
             self.g.text(
@@ -444,7 +597,7 @@ impl Scene<'_, '_> {
                 self.tr(cn, en),
                 15.,
                 active,
-                if active { t.on_accent } else { t.muted },
+                if active { t.accent } else { t.muted },
                 Center,
             )
         }
@@ -457,22 +610,23 @@ impl Scene<'_, '_> {
             .frame()
             .map(|f| clock_string(f.clock, true))
             .unwrap_or_else(|| "—".into());
-        self.g.fill(clock, 16., t.raised);
+        self.g.fill(clock, 15., t.surface);
+        self.g.border(clock, 15., t.line);
         self.g
-            .arc(pt(clock.x + 20., clock.cy()), 7.6, 0., 1., t.muted, 1.4);
+            .arc(pt(clock.x + 22., clock.cy()), 7.6, 0., 1., t.muted, 1.4);
         self.g.path(
             &[
-                pt(clock.x + 20., clock.cy() - 4.),
-                pt(clock.x + 20., clock.cy()),
-                pt(clock.x + 23.5, clock.cy() + 2.),
+                pt(clock.x + 22., clock.cy() - 4.),
+                pt(clock.x + 22., clock.cy()),
+                pt(clock.x + 25.5, clock.cy() + 2.),
             ],
             t.muted,
             1.4,
         );
         self.g.text(
-            rect(clock.x + 38., clock.y, 84., clock.h),
+            rect(clock.x + 37., clock.y - 0.5, 70., clock.h),
             &at,
-            16.,
+            14.5,
             true,
             t.text,
             Left,
@@ -487,15 +641,23 @@ impl Scene<'_, '_> {
         self.ic(
             rect(14., BAR + 12., 38., 35.),
             '\u{e700}',
-            Action::CollapseNav,
+            Action::CollapseNav(!self.compact),
         );
         let bh = (self.h * 0.051).clamp(41., 54.);
-        for (i, (page, ch)) in [
-            (Page::Overview, '\u{e80f}'),
-            (Page::Processes, '\u{e81e}'),
-            (Page::Mcp, '\u{e74c}'),
-            (Page::History, '\u{e81c}'),
-            (Page::Diagnostics, '\u{e9d9}'),
+        let (nav_position, _) = self.v.slider_positions();
+        let highlight = rect(9., BAR + 64. + (bh + 8.) * nav_position, self.nav - 18., bh);
+        self.g.fill(highlight, 10., t.selected(t.sidebar));
+        self.g.fill(
+            rect(highlight.x, highlight.y + 7., 4., bh - 14.),
+            2.,
+            t.accent,
+        );
+        for (i, page) in [
+            Page::Overview,
+            Page::Processes,
+            Page::Mcp,
+            Page::History,
+            Page::Diagnostics,
         ]
         .into_iter()
         .enumerate()
@@ -504,19 +666,16 @@ impl Scene<'_, '_> {
             let active = self.v.page == page;
             let r = rect(9., BAR + 64. + (bh + 8.) * i as f32, self.nav - 18., bh);
             self.zone(r, a);
-            if active {
-                self.g.fill(r, 10., t.selected(t.sidebar));
-                self.g.fill(rect(r.x, r.y + 7., 4., bh - 14.), 2., t.accent);
-            } else {
+            if !active && self.v.motion.is_none() {
                 self.over(r, a)
             }
             let c = if active { t.accent } else { t.muted };
-            self.g.glyph(rect(13., r.y, 40., r.h), ch, 20., c);
+            self.nav_icon(rect(13., r.y, 40., r.h), page, c);
             if !self.compact {
                 self.g.text(
-                    rect(60., r.y, self.nav - 74., r.h),
+                    rect(57., r.y, self.nav - 84., r.h),
                     page.label(self.v.zh()),
-                    17.,
+                    16.,
                     active,
                     c,
                     Left,
@@ -531,11 +690,12 @@ impl Scene<'_, '_> {
                         self.nav - 34.
                     };
                     let y = if self.compact { r.y + 9. } else { r.cy() };
-                    self.g.circle(x, y, 11., t.warning);
+                    self.g
+                        .circle(x, y, if self.compact { 8.5 } else { 10. }, t.warning);
                     self.g.text(
                         rect(x - 11., y - 10., 22., 20.),
                         &(n.min(99)).to_string(),
-                        12.,
+                        if self.compact { 10.5 } else { 12. },
                         true,
                         t.bg,
                         Center,
@@ -574,25 +734,30 @@ impl Scene<'_, '_> {
             );
             if !self.compact {
                 self.g
-                    .label(rect(59., r.y, self.nav - 121., r.h), label, 16., t.text);
+                    .label(rect(57., r.y, self.nav - 116., r.h), label, 16., t.text);
                 if i == 0 {
                     self.g
-                        .fill(rect(r.r() - 51., r.cy() - 8., 16., 16.), 5., t.accent);
+                        .fill(rect(r.r() - 46., r.cy() - 7., 14., 14.), 4., t.accent);
                     self.g
                         .glyph(rect(r.r() - 31., r.y, 28., r.h), '\u{e70d}', 12., t.text)
                 }
             }
         }
     }
-    fn footer(&mut self, r: Rect) {
+    fn footer(&mut self, r: Rect, rows: &[Row]) {
         let t = self.t;
         let f = self.v.frame();
         self.g.fill(r, 12., t.surface);
         self.g.border(r, 12., t.line);
         let n = f.map_or(0, |f| f.alerts);
         let mut c = t.warning;
+        let mut show_alerts = false;
         let txt = if self.v.save_error {
             self.tr("设置未能保存", "Could not save preferences")
+                .to_owned()
+        } else if f.is_none() {
+            c = t.accent;
+            self.tr("等待首次采样", "Waiting for the first sample")
                 .to_owned()
         } else if f.is_some_and(|f| f.error) {
             self.tr("暂时无法读取进程列表", "Could not read process list")
@@ -609,7 +774,11 @@ impl Scene<'_, '_> {
                 "Only per-agent totals retained at this time",
             )
             .to_owned()
+        } else if let Some((message, color)) = self.context_message(rows) {
+            c = color;
+            message
         } else if n > 0 {
+            show_alerts = self.v.page != Page::Diagnostics;
             if self.v.zh() {
                 format!("{n} 个疑似残留进程")
             } else {
@@ -635,30 +804,48 @@ impl Scene<'_, '_> {
             self.tr("未发现疑似残留进程", "No detached processes detected")
                 .to_owned()
         };
+        let icon = rect(r.x + 14., r.cy() - 12., 24., 24.);
+        self.g.fill(icon, 12., t.surface.mix(c, 0.1));
         self.g.glyph(
-            rect(r.x + 12., r.y, 28., r.h),
+            icon,
             if c == t.success {
                 '\u{e73e}'
-            } else {
+            } else if c == t.warning {
                 '\u{e7ba}'
+            } else {
+                '\u{e946}'
             },
-            16.,
+            14.,
             c,
         );
-        self.g
-            .label(rect(r.x + 48., r.y, r.w - 340., r.h), &txt, 15., t.text);
-        if n > 0 && txt.starts_with(|c: char| c.is_ascii_digit()) {
+        let status = rect(r.x + 48., r.y, r.w - 340., r.h);
+        self.g.label(status, &txt, 15., t.text);
+        if show_alerts {
             let action = Action::Page(Page::Diagnostics);
-            let b = rect(r.x + 224., r.y + 5., 118., r.h - 10.);
+            let label = self.tr("查看详情", "Details");
+            let left = status.x + self.g.width(&txt, 15., false) + 9.;
+            let b = rect(
+                left,
+                r.cy() - 15.,
+                self.g.width(label, 14.5, true) + 38.,
+                30.,
+            );
             self.zone(b, action);
             self.over(b, action);
             self.g.text(
-                b,
-                self.tr("查看详情  ↗", "Details  ↗"),
-                15.,
+                rect(b.x + 10., b.y, b.w - 22., b.h),
+                label,
+                14.5,
                 true,
                 t.accent,
-                Center,
+                Left,
+            );
+            let x = b.r() - 13.;
+            let y = b.cy();
+            self.g.path(
+                &[pt(x - 2., y - 4.), pt(x + 2., y), pt(x - 2., y + 4.)],
+                t.accent,
+                1.5,
             );
         }
         let count = f.map_or(0, |f| f.mcp_count);

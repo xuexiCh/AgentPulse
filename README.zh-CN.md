@@ -1,6 +1,6 @@
 # AgentPulse
 
-**简体中文** · [English](README.md) · [Windows x64 预览版](https://github.com/xuexiCh/AgentPulse/releases/tag/v0.1.1) · [MIT 许可证](LICENSE)
+**简体中文** · [English](README.md) · [Windows x64 预览版](https://github.com/xuexiCh/AgentPulse/releases/tag/v0.1.2) · [MIT 许可证](LICENSE)
 
 **刚才风扇突然响了，是哪个编程助手在占 CPU？** 拖回峰值那一秒，就能看到当时的进程树、CPU 和专用工作集。AgentPulse 在 Windows 本机运行，支持识别 Codex、Claude Code、Cursor 和 OpenCode。
 
@@ -10,9 +10,9 @@
 
 ## 一分钟上手
 
-1. [下载便携压缩包](https://github.com/xuexiCh/AgentPulse/releases/download/v0.1.1/AgentPulse-v0.1.1-windows-x64.zip)并解压。预览版尚未签名，建议使用已更新的 Windows 11 x64。无需安装、管理员权限、账号或 API 密钥。
+1. [下载便携压缩包](https://github.com/xuexiCh/AgentPulse/releases/download/v0.1.2/AgentPulse-v0.1.2-windows-x64.zip)并解压。预览版尚未签名，建议使用已更新的 Windows 11 x64。无需安装、管理员权限、账号或 API 密钥。
 2. 双击 `AgentPulse.exe` 开始监控。首次采样会建立 CPU 基线。如果列表为空，可以启动一个支持的编程助手。
-3. 拖动 CPU 曲线或下方活动轨道，选中进程，按 **P** 定位它在当前时间范围内的峰值。按**空格**返回实时。回看历史时，后台仍在采样。
+3. 点 CPU 卡片里的**峰值**，查看总占用最高时哪个进程最忙。悬停查看读数，拖动查看快照，滚动鼠标滚轮放大或缩小时间范围。点**返回**撤销跳转，点**返回实时**继续看当前数据。回看历史时，后台仍在采样。
 4. 最小化后默认在系统托盘继续采样。单击托盘图标恢复，右键可以退出。关闭主窗口会退出程序并清空本次记录。
 
 想先体验截图中的案例，可以在解压目录运行 `.\AgentPulse.exe --demo`。演示模式使用模拟数据，不扫描本机进程。切换演示和本机模式会重新开始记录。
@@ -31,15 +31,21 @@
 
 | 操作 | 功能 |
 | --- | --- |
-| Ctrl K / Esc | 搜索名称、PID、项目标签 / 关闭菜单或清空搜索 |
+| Ctrl K 或 Ctrl F | 搜索进程名、PID 或项目标签，支持 Ctrl V 粘贴 |
+| ↑ / ↓ / Enter | 选择匹配项并在进程树中定位，也可用 Enter 展开或收起分组 |
+| Esc | 关闭菜单、清空搜索或返回跳转前的位置 |
+| Ctrl P / P | 定位总 CPU 峰值 / 选中行的峰值。也可点击进程行的趋势图 |
+| Ctrl C | 在搜索框外复制选中进程的 PID，也可点击详情中的 PID 行 |
 | 空格 / ← / → | 暂停查看或返回实时 / 前后移动一个采样点 |
-| Home / End / P | 显示范围起点 / 返回实时 / 当前行的 CPU 峰值 |
-| Ctrl T / Ctrl L | 切换主题 / 切换中英文 |
+| Home / End | 显示范围起点 / 返回实时 |
+| Ctrl T / Ctrl L | 用鼠标或方向键预览主题，点击或按 Enter 应用 / 切换中英文 |
 | Ctrl D / F1 | 切换演示数据 / 操作提示 |
 
 应用没有遥测或云端服务。历史记录只保存在内存里。默认会读取本机进程列表，并通过 Windows 管理规范服务（WMI）查询新发现的 Agent 和相关解释器候选进程的命令行。提取标签后丢弃原始参数。项目标签取自受支持的工作目录参数的最后一级目录名。**分享本机截图前请检查其中的项目名等信息。**
 
 使用 `--no-labels` 启动可在本次运行中禁用 WMI 命令行查询，也可以在设置里关闭标签识别。关闭后 MCP 和项目识别能力会降低。`--tray` 直接启动到托盘，`--lang zh` 或 `--lang en` 指定界面语言。默认使用 Direct2D 软件绘制。传入 `--gpu` 可让 Windows 选择加速渲染，失败时回退到软件绘制。
+
+启动失败、绘图重试后仍然失败或发生 Rust panic 时，程序会尝试在 `%LOCALAPPDATA%\AgentPulse\last-failure.txt` 留下简短记录。内容仅包括版本、时间和 Windows 错误码或可用的源码文件名及行号。只保留最近一次，不上传。进程被外部终止时可能没有记录。
 
 ## 自定义主题
 

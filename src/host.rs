@@ -7,10 +7,10 @@ use crate::{
     surface::Surface,
     theme::{self, Preferences},
     tray::{self, TRAY_EVENT, Tray},
-    view::{Action, View},
+    view::{Action, Motion, Notice, Pop, View},
     worker::{SAMPLE, Worker},
 };
-use std::{cell::RefCell, mem::size_of};
+use std::{cell::RefCell, mem::size_of, time::Instant};
 use windows::{
     Win32::{
         Foundation::*,
@@ -20,10 +20,15 @@ use windows::{
             Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
         },
     },
-    core::{Error, PCWSTR, Result, w},
+    core::{Error, HRESULT, HSTRING, PCWSTR, Result, w},
 };
 
 const DEMO_TIMER: usize = 1;
+const MOTION_TIMER: usize = 2;
+const NOTICE_TIMER: usize = 3;
+const HINT_TIMER: usize = 4;
+mod clipboard;
+mod feedback;
 const GRAPHICS_ERROR: u32 = WM_APP + 3;
 const CLASS: PCWSTR = w!("AgentPulse.Window");
 const TITLE: PCWSTR = w!("AgentPulse");
@@ -31,6 +36,7 @@ const TITLE: PCWSTR = w!("AgentPulse");
 enum Drag {
     Timeline,
     Scroll(f32),
+    Text,
 }
 
 struct App {
@@ -40,9 +46,14 @@ struct App {
     tray: Tray,
     drag: Option<Drag>,
     wheel: i32,
+    plot_wheel: i32,
+    motion_start: Option<Instant>,
+    animations: bool,
     surrogate: Option<u16>,
     tracking: bool,
+    menu_cursor: Option<Action>,
     suspended: bool,
+    graphics_failure: Option<HRESULT>,
     no_labels: bool,
     testing: bool,
 }
@@ -81,25 +92,74 @@ impl App {
         }
     }
     fn press(&mut self, p: Point) -> Effect {
+        self.menu_cursor = None;
+        self.view.notice = None;
+        self.view.peek = None;
+        self.view.hint_ready = false;
+        self.view.pressed = None;
         let hits = &self.surface.hits;
-        let Some(a) = hits.at(p) else {
+        self.surface.hover = hits.at(p);
+        let Some(a) = self.surface.hover else {
             self.view.searching = false;
             return Effect::None;
         };
         if self.no_labels && a == Action::Labels {
             return Effect::None;
         }
-        if a == Action::Pin {
-            self.drag = Some(Drag::Timeline)
+        match a {
+            Action::Pin => {
+                self.drag = Some(Drag::Timeline);
+                self.view.apply(a, hits.scrub(p), hits.max_scroll)
+            }
+            Action::Thumb => {
+                self.drag = Some(Drag::Scroll(p.y - hits.thumb.y));
+                Effect::Scrub
+            }
+            Action::Search => {
+                self.view.start_search(false);
+                if let Some(i) = hits.text_index(p.x)
+                    && self.view.search.is_char_boundary(i)
+                {
+                    self.view.edit.move_to(i, false)
+                }
+                self.drag = Some(Drag::Text);
+                Effect::Scrub
+            }
+            _ => {
+                // Commit a click on release, so a drag away cancels even Quit.
+                self.view.pressed = Some(a);
+                Effect::Scrub
+            }
         }
-        if a == Action::Thumb {
-            self.drag = Some(Drag::Scroll(p.y - hits.thumb.y))
+    }
+    fn release(&mut self, p: Point) -> Effect {
+        if self.drag.take().is_some() {
+            return Effect::None;
         }
-        self.view.apply(a, hits.scrub(p), hits.max_scroll)
+        let Some(action) = self.view.pressed.take() else {
+            return Effect::None;
+        };
+        let h = &self.surface.hits;
+        self.surface.hover = None;
+        if h.at(p) != Some(action) {
+            return Effect::None;
+        }
+        self.view.apply(action, h.scrub(p), h.max_scroll)
     }
     fn moving(&mut self, p: Point) -> bool {
+        self.menu_cursor = None;
         let h = &self.surface.hits;
         match self.drag {
+            Some(Drag::Text) => {
+                if let Some(i) = h.text_index(p.x)
+                    && self.view.search.is_char_boundary(i)
+                    && i != self.view.edit.caret
+                {
+                    self.view.edit.move_to(i, true);
+                    return true;
+                }
+                false
+            }
             Some(Drag::Timeline) => {
                 let before = self.view.pinned;
                 self.view.pin_at(h.scrub(p));
@@ -113,7 +173,24 @@ impl App {
                 before != self.view.scroll
             }
             None => {
-                let over = h.at(p);
+                let over = h
+                    .at(p)
+                    .filter(|a| self.view.pressed.is_none_or(|armed| armed == *a));
+                if over == Some(Action::Pin) {
+                    let fraction = h.scrub(p);
+                    let before = self
+                        .view
+                        .peek
+                        .and_then(|r| self.view.at_ratio(r))
+                        .map(|f| f.tick);
+                    self.view.peek = Some(fraction);
+                    if before != self.view.at_ratio(fraction).map(|f| f.tick) {
+                        self.surface.hover = over;
+                        return true;
+                    }
+                } else {
+                    self.view.peek = None;
+                }
                 if self.surface.hover == over {
                     return false;
                 }
@@ -124,14 +201,31 @@ impl App {
     }
     fn scroll(&mut self, x: i32, y: i32, delta: i32) -> bool {
         let h = &self.surface.hits;
-        if self.view.pop.is_some() || !h.table.contains(self.surface.point(x, y)) {
+        let p = self.surface.point(x, y);
+        if self.view.pop.is_some() || self.drag.is_some() || self.view.pressed.is_some() {
+            return false;
+        }
+        if h.plot.contains(p) {
+            self.plot_wheel += delta;
+            let n = self.plot_wheel / 120;
+            self.plot_wheel %= 120;
+            return n != 0 && self.view.zoom_at(n, h.scrub(p));
+        }
+        if !h.table.contains(p) {
             return false;
         }
         self.wheel += delta;
         let n = self.wheel / 120;
         self.wheel %= 120;
+        let old = self.view.scroll;
         self.view.scroll_by(-3 * n, h.max_scroll);
-        n != 0
+        if old != self.view.scroll {
+            self.view.hint_ready = false;
+            self.surface.hover = None;
+            self.view.reveal = false;
+            return true;
+        }
+        false
     }
     fn input(&mut self, k: u16) {
         if !self.view.searching {
@@ -152,7 +246,14 @@ impl App {
         }
     }
     fn suspend(&mut self) {
+        self.menu_cursor = None;
         self.suspended = true;
+        self.view.peek = None;
+        self.view.pressed = None;
+        self.view.motion = None;
+        self.motion_start = None;
+        self.view.notice = None;
+        self.view.hint_ready = false;
         self.drag = None;
         self.surface.release();
     }
@@ -198,6 +299,7 @@ fn perform(hwnd: HWND, e: Effect) {
                 return;
             }
             Effect::Tray => {
+                feedback::stop(hwnd);
                 let ok = state(|a| {
                     let ok = a.tray.active || a.tray.add();
                     a.suspend();
@@ -223,6 +325,9 @@ fn perform(hwnd: HWND, e: Effect) {
             }
             Effect::Scrub => {
                 SetCapture(hwnd);
+            }
+            Effect::CopyPid(_) | Effect::CopySearch | Effect::Paste => {
+                feedback::clipboard_action(hwnd, e)
             }
             Effect::Save => {
                 state(App::save);
@@ -356,33 +461,42 @@ fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_SIZE => {
             if w.0 as u32 == SIZE_MINIMIZED {
+                feedback::stop(hwnd);
                 state(App::suspend);
             } else {
-                state(|a| a.suspended = a.tray.active);
+                state(|a| {
+                    a.suspended = a.tray.active;
+                    a.view.maximized = w.0 as u32 == SIZE_MAXIMIZED;
+                    a.view.peek = None;
+                });
                 repaint(hwnd)
             }
         }
         WM_PAINT => unsafe {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            let failed = state(|a| !a.suspended && a.surface.present(hwnd, &mut a.view).is_err())
-                .unwrap_or(false);
+            let failed = state(|a| {
+                if !a.suspended
+                    && let Err(err) = a.surface.present(hwnd, &mut a.view)
+                {
+                    // Surface already retried with fresh resources and software rendering.
+                    a.graphics_failure = Some(err.code());
+                    a.suspend();
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
             let _ = EndPaint(hwnd, &ps);
-            if failed {
-                let _ = PostMessageW(hwnd, GRAPHICS_ERROR, WPARAM(0), LPARAM(0));
+            if failed && PostMessageW(hwnd, GRAPHICS_ERROR, WPARAM(0), LPARAM(0)).is_err() {
+                PostQuitMessage(1);
             }
         },
         GRAPHICS_ERROR => unsafe {
-            state(App::suspend);
-            if !state(|a| a.testing).unwrap_or(false) {
-                MessageBoxW(
-                    hwnd,
-                    w!("Direct2D could not initialize. Check your display driver."),
-                    TITLE,
-                    MB_ICONERROR,
-                );
+            if state(|a| a.graphics_failure.is_some()) == Some(true) && DestroyWindow(hwnd).is_err()
+            {
+                PostQuitMessage(1);
             }
-            let _ = DestroyWindow(hwnd);
         },
         SAMPLE => {
             let redraw = state(|a| {
@@ -400,6 +514,18 @@ fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
                 repaint(hwnd)
             }
         }
+        WM_SETTINGCHANGE => {
+            let on = feedback::animations_enabled();
+            state(|a| a.animations = on && !a.testing);
+            if !on {
+                feedback::stop(hwnd);
+                repaint(hwnd)
+            }
+            return None;
+        }
+        WM_TIMER if matches!(w.0, MOTION_TIMER | NOTICE_TIMER | HINT_TIMER) => {
+            feedback::tick(hwnd, w.0)
+        }
         WM_TIMER if w.0 == DEMO_TIMER => {
             let redraw = state(|a| {
                 if let Some(d) = &a.view.demo {
@@ -414,18 +540,24 @@ fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         }
         WM_LBUTTONDOWN => {
             let p = xy(l);
-            if let Some(e) = state(|a| a.press(a.surface.point(p.x, p.y))) {
-                perform(hwnd, e)
+            unsafe {
+                let _ = KillTimer(hwnd, HINT_TIMER);
             }
+            feedback::command(hwnd, |a| a.press(a.surface.point(p.x, p.y)));
         }
         WM_MOUSEMOVE => {
             let p = xy(l);
             let result = state(|a| {
                 let track = !a.tracking;
                 a.tracking = true;
-                (track, a.moving(a.surface.point(p.x, p.y)))
+                let prior = a.surface.hover;
+                let dirty = a.moving(a.surface.point(p.x, p.y));
+                (track, dirty, prior != a.surface.hover)
             });
-            if let Some((track, dirty)) = result {
+            if let Some((track, dirty, changed)) = result {
+                if changed {
+                    feedback::hover(hwnd)
+                }
                 if track {
                     unsafe {
                         let mut t = TRACKMOUSEEVENT {
@@ -443,19 +575,40 @@ fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             }
         }
         WM_MOUSELEAVE => {
+            unsafe {
+                let _ = KillTimer(hwnd, HINT_TIMER);
+            }
             if state(|a| {
+                a.view.hint_ready = false;
                 a.tracking = false;
+                a.view.peek = None;
                 a.surface.hover.take().is_some()
             }) == Some(true)
             {
                 repaint(hwnd)
             }
         }
-        WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            if state(|a| a.drag.take().is_some()) == Some(true) && msg == WM_LBUTTONUP {
+        WM_LBUTTONUP => {
+            let p = xy(l);
+            if state(|a| a.drag.is_some() || a.view.pressed.is_some()) == Some(true) {
+                feedback::command(hwnd, |a| a.release(a.surface.point(p.x, p.y)));
                 unsafe {
-                    let _ = ReleaseCapture();
+                    if GetCapture() == hwnd {
+                        let _ = ReleaseCapture();
+                    }
                 }
+            }
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if state(|a| {
+                a.drag = None;
+                a.view.pressed.take().is_some()
+            }) == Some(true)
+            {
+                repaint(hwnd)
+            }
+            if msg == WM_CANCELMODE {
+                return None;
             }
         }
         WM_SETCURSOR if l.0 as u16 == HTCLIENT as u16 && cursor(hwnd) => return Some(LRESULT(1)),
@@ -464,18 +617,62 @@ fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             unsafe {
                 let _ = ScreenToClient(hwnd, &mut p);
             }
-            if state(|a| a.scroll(p.x, p.y, (w.0 >> 16) as i16 as i32)) == Some(true) {
-                repaint(hwnd)
-            }
+            feedback::command_if(hwnd, |a| {
+                a.scroll(p.x, p.y, (w.0 >> 16) as i16 as i32)
+                    .then_some(Effect::None)
+            });
         }
         WM_KEYDOWN => {
             let k = w.0 as u16;
-            if l.0 & (1 << 30) != 0 && !matches!(k, 0x21 | 0x22 | 0x25 | 0x27 | 8) {
+            if l.0 & (1 << 30) != 0 && !matches!(k, 0x21 | 0x22 | 0x25..=0x28 | 0x2e | 8) {
                 return Some(LRESULT(0));
             }
             let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
-            if let Some(e) = state(|a| a.view.key(k, ctrl, a.surface.hits.max_scroll)) {
-                perform(hwnd, e)
+            let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+            feedback::command(hwnd, |a| {
+                if k == 27 && (a.view.pressed.take().is_some() || a.drag.take().is_some()) {
+                    return Effect::None;
+                }
+                if a.view.pressed.is_some() || a.drag.is_some() {
+                    return Effect::None;
+                }
+                let menu = a.view.pop;
+                if !ctrl && matches!(menu, Some(Pop::Theme | Pop::Filter | Pop::Settings)) {
+                    if matches!(k, 0x26 | 0x28 | 9) {
+                        let dir = if k == 0x26 || k == 9 && shift { -1 } else { 1 };
+                        let current = a.menu_cursor.or(a.surface.hover).or(match menu {
+                            Some(Pop::Theme) => Some(Action::Theme(a.view.current)),
+                            Some(Pop::Filter) => Some(Action::Filter(a.view.filter)),
+                            _ => None,
+                        });
+                        a.menu_cursor = a.surface.hits.menu_step(current, dir);
+                        a.surface.hover = a.menu_cursor;
+                        return Effect::None;
+                    }
+                    if matches!(k, 13 | 0x20)
+                        && let Some(action) = a.menu_cursor.take()
+                    {
+                        a.surface.hover = None;
+                        return a.view.apply(action, 0., a.surface.hits.max_scroll);
+                    }
+                }
+                if !matches!(k, 0x10 | 0x11) {
+                    a.menu_cursor = None;
+                    a.surface.hover = None;
+                    a.view.hint_ready = false;
+                }
+                if shift {
+                    a.view.key_mod(k, ctrl, true, a.surface.hits.max_scroll)
+                } else {
+                    a.view.key(k, ctrl, a.surface.hits.max_scroll)
+                }
+            });
+            if k == 27 {
+                unsafe {
+                    if GetCapture() == hwnd {
+                        let _ = ReleaseCapture();
+                    }
+                }
             }
         }
         WM_CHAR => {
@@ -488,7 +685,13 @@ fn dispatch(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
             }
         }
         WM_KILLFOCUS => {
+            feedback::stop(hwnd);
             state(|a| {
+                a.menu_cursor = None;
+                a.drag = None;
+                a.view.pressed = None;
+                a.view.peek = None;
+                a.surface.hover = None;
                 a.view.searching = false;
                 a.view.pop = None;
                 a.surrogate = None;
@@ -658,9 +861,14 @@ fn launch() -> Result<()> {
         tray: Tray::new(hwnd, icon),
         drag: None,
         wheel: 0,
+        plot_wheel: 0,
+        motion_start: None,
+        animations: !opt.testing && feedback::animations_enabled(),
         surrogate: None,
         tracking: false,
+        menu_cursor: None,
         suspended: false,
+        graphics_failure: None,
         no_labels: opt.no_labels,
         testing: opt.testing,
     };
@@ -692,7 +900,18 @@ fn launch() -> Result<()> {
             }
         }
     }
-    Ok(())
+    finish_loop(state(|a| a.graphics_failure).flatten())
+}
+fn finish_loop(failure: Option<HRESULT>) -> Result<()> {
+    match failure {
+        Some(code) => Err(Error::new(
+            code,
+            HSTRING::from(
+                "Direct2D could not draw the window after retrying. Check the display driver.",
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 pub fn run() -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED)? }
@@ -704,3 +923,9 @@ pub fn run() -> Result<()> {
 
 #[cfg(feature = "capture")]
 mod verify;
+
+#[test]
+fn fatal_graphics_error_survives_window_shutdown() {
+    assert!(finish_loop(None).is_ok());
+    assert_eq!(finish_loop(Some(E_FAIL)).unwrap_err().code(), E_FAIL);
+}

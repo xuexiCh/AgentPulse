@@ -1,11 +1,13 @@
 //! Window-independent navigation and process tree. Selections are stable IDs,
 //! never row indices, and the history cursor is a capture time, not a pixel.
+mod interaction;
 use crate::{
     demo::{Demo, PEAK},
     history::History,
     model::*,
     theme::{Preferences, Theme},
 };
+pub use interaction::{Edit, Jump, Motion, Notice, Position};
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
@@ -81,7 +83,8 @@ pub enum Action {
     Labels,
     MinTray,
     Compact,
-    CollapseNav,
+    CollapseNav(bool),
+    Inspect(Agent),
     Search,
     Clear,
     Sort(Sort),
@@ -91,6 +94,11 @@ pub enum Action {
     Select(Selection),
     ClosePanel,
     Peak,
+    RowPeak(Selection),
+    TotalPeak,
+    Back,
+    Step(i32),
+    CopyPid(Key),
     Demo,
     Scroll(i32),
     Thumb,
@@ -105,6 +113,9 @@ pub struct Row {
     pub depth: u8,
     pub branches: bool,
     pub expanded: bool,
+    /// Bit i records a continuing sibling at depth i+1. Carry it with each
+    /// row so tree lines stay connected when ancestors scroll out of view.
+    pub guides: u8,
     pub usage: Usage,
 }
 
@@ -114,10 +125,20 @@ pub struct View {
     pub current: usize,
     pub page: Page,
     pub pop: Option<Pop>,
-    pub compact_nav: bool,
+    pub compact_nav: Option<bool>,
+    pub maximized: bool,
+    /// Hovering the chart previews a value without altering the selected frame.
+    pub peek: Option<f32>,
     pub show_details: bool,
     pub search: String,
     pub searching: bool,
+    pub edit: Edit,
+    pub pressed: Option<Action>,
+    pub hint_ready: bool,
+    pub notice: Option<Notice>,
+    pub motion: Option<Motion>,
+    pub back: Option<Box<Position>>,
+    pub reveal: bool,
     pub expanded: HashSet<Selection>,
     pub sort: Sort,
     pub desc: bool,
@@ -143,10 +164,19 @@ impl View {
             current,
             page: Page::Processes,
             pop: None,
-            compact_nav: false,
+            compact_nav: None,
+            maximized: false,
+            peek: None,
             show_details: true,
             search: String::new(),
             searching: false,
+            edit: Edit::default(),
+            pressed: None,
+            hint_ready: false,
+            notice: None,
+            motion: None,
+            back: None,
+            reveal: false,
             expanded: HashSet::from([Selection::Group(Agent::Codex)]),
             sort: Sort::Cpu,
             desc: true,
@@ -176,6 +206,11 @@ impl View {
         if self.zh() { zh } else { en }
     }
     pub fn switch_source(&mut self) {
+        self.notice = None;
+        self.pressed = None;
+        self.motion = None;
+        self.reveal = false;
+        self.peek = None;
         self.history = History::default();
         self.pinned = None;
         self.selected = None;
@@ -260,13 +295,20 @@ impl View {
         // Grow the live axis until the requested span is available.
         (end.saturating_sub(self.span).max(first).min(end), end)
     }
-    pub fn pin_at(&mut self, ratio: f32) {
+    pub fn at_ratio(&self, ratio: f32) -> Option<&Frame> {
         if self.history.len() == 0 {
-            return;
+            return None;
         }
         let (a, b) = self.domain();
         let t = a + ((b - a) as f64 * ratio.clamp(0., 1.) as f64).round() as u64;
-        let tick = self.history.get(self.history.nearest(t)).tick;
+        Some(self.history.get(self.history.nearest(t)))
+    }
+    pub fn pin_at(&mut self, ratio: f32) {
+        self.peek = None;
+        let Some(tick) = self.at_ratio(ratio).map(|f| f.tick) else {
+            return;
+        };
+        let (_, b) = self.domain();
         self.pinned = Some((tick, b));
         self.limited = false;
         if matches!(self.page, Page::Overview | Page::Processes) {
@@ -292,16 +334,6 @@ impl View {
             self.page = Page::History
         }
     }
-    pub fn select_peak(&mut self) {
-        let (a, b) = self.domain();
-        if let Some(t) = self.history.peak(self.selected, a, b) {
-            self.pinned = Some((t, b));
-            self.limited = false;
-            if matches!(self.page, Page::Overview | Page::Processes) {
-                self.page = Page::History
-            }
-        }
-    }
     pub fn range(&mut self, span: u64) {
         self.span = span;
         if let Some((t, _)) = self.pinned {
@@ -309,6 +341,8 @@ impl View {
         }
     }
     fn filtered_reset(&mut self) {
+        self.back = None;
+        self.edit = Edit::default();
         self.search.clear();
         self.searching = false;
         self.scroll = 0;
@@ -437,6 +471,7 @@ impl View {
                 depth: 0,
                 branches: !filtered && !group_rows.is_empty(),
                 expanded: open,
+                guides: 0,
             });
             if !open {
                 continue;
@@ -465,7 +500,15 @@ impl View {
             if let Some(kids) = children.get_mut(&None) {
                 push(kids, &mut stack, 1)
             }
+            let mut guides = 0u8;
             while let Some((p, depth)) = stack.pop() {
+                if depth <= 8 {
+                    let bit = 1u8 << (depth - 1);
+                    guides &= bit - 1;
+                    if stack.last().is_some_and(|(_, next)| *next == depth) {
+                        guides |= bit
+                    }
+                }
                 let sel = Selection::Pid(p.meta.key);
                 let expanded = self.expanded.contains(&sel);
                 let sub = children.remove(&Some(p.meta.key));
@@ -476,6 +519,7 @@ impl View {
                     usage: Usage::of(p),
                     branches: sub.is_some(),
                     expanded,
+                    guides,
                 });
                 if expanded && let Some(mut sub) = sub {
                     push(&mut sub, &mut stack, depth.saturating_add(1))

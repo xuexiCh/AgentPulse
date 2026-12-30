@@ -216,7 +216,7 @@ impl Renderer {
     }
 }
 /// A single transparent plot layer. The cursor, labels, and per-PID readings
-/// remain dynamic. The layer is only kept while the time axis is pinned.
+/// remain dynamic. Reuse the layer when pinned or previewing the same samples.
 pub struct PlotLayer {
     rect: Rect,
     color: Color,
@@ -244,6 +244,13 @@ impl<'a> Canvas<'a> {
     pub fn clear(&self, c: Color) {
         unsafe { self.target.Clear(Some(&rgba(c, 1.))) }
     }
+    pub fn dim(&self, r: Rect) {
+        // All other primitives reset the shared brush through brush().
+        unsafe {
+            self.solid.SetColor(&rgba(Color(0), 0.42));
+            self.target.FillRectangle(&r.raw(), &self.solid);
+        }
+    }
     pub fn fill(&self, r: Rect, radius: f32, c: Color) {
         unsafe {
             if radius > 0. {
@@ -255,9 +262,16 @@ impl<'a> Canvas<'a> {
         }
     }
     pub fn border(&self, r: Rect, radius: f32, c: Color) {
+        self.border_stroke(r, radius, c, 1.);
+    }
+    pub fn border_stroke(&self, r: Rect, radius: f32, c: Color, width: f32) {
         unsafe {
-            self.target
-                .DrawRoundedRectangle(&r.inset(0.5).rounded(radius), self.brush(c), 1., None)
+            self.target.DrawRoundedRectangle(
+                &r.inset(width / 2.).rounded(radius),
+                self.brush(c),
+                width,
+                None,
+            )
         }
     }
     pub fn line(&self, x: f32, y: f32, x2: f32, y2: f32, c: Color, width: f32) {
@@ -306,6 +320,24 @@ impl<'a> Canvas<'a> {
     }
     pub fn label(&mut self, r: Rect, s: &str, size: f32, c: Color) {
         self.text(r, s, size, false, c, Align::Left)
+    }
+    /// Measure with the same fallback fonts and weight as the final drawing.
+    pub fn width(&mut self, s: &str, size: f32, bold: bool) -> f32 {
+        let face = Face {
+            size: (size * 2.).round() as u16,
+            bold,
+            icon: false,
+            align: Align::Left,
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if let Ok(layout) = self.store.layout(s, face, rect(0., 0., 4096., 80.))
+            && unsafe { layout.GetMetrics(&mut metrics) }.is_ok()
+        {
+            return metrics.widthIncludingTrailingWhitespace.ceil();
+        }
+        s.chars()
+            .map(|c| if c.is_ascii() { size * 0.56 } else { size })
+            .sum()
     }
     pub fn glyph(&mut self, r: Rect, glyph: char, size: f32, c: Color) {
         self.typeset(
@@ -365,6 +397,25 @@ impl<'a> Canvas<'a> {
             unsafe { self.target.DrawGeometry(&g, self.brush(col), width, None) }
         }
     }
+    pub fn polygon(&self, p: &[Point], c: Color) {
+        if p.len() >= 3
+            && let Ok(shape) = self.geometry(p, true)
+        {
+            unsafe { self.target.FillGeometry(&shape, self.brush(c), None) }
+        }
+    }
+    pub fn wash(&self, r: Rect, radius: f32, from: Color, to: Color) {
+        if let Ok(b) = self.gradient(
+            pt(r.x, r.y),
+            pt(r.x + r.w * 0.63, r.b()),
+            rgba(from, 1.),
+            rgba(to, 1.),
+        ) {
+            unsafe { self.target.FillRoundedRectangle(&r.rounded(radius), &b) }
+        } else {
+            self.fill(r, radius, to)
+        }
+    }
     fn gradient(
         &self,
         start: Point,
@@ -404,6 +455,9 @@ impl<'a> Canvas<'a> {
     }
     pub fn graph(&self, points: &[Point], r: Rect, col: Color, width: f32) {
         if points.len() < 2 {
+            if let Some(p) = points.first() {
+                self.circle(p.x, p.y, width * 0.8, col);
+            }
             return;
         }
         let mut area = points.to_vec();
@@ -413,8 +467,8 @@ impl<'a> Canvas<'a> {
             && let Ok(b) = self.gradient(
                 pt(r.x, r.y),
                 pt(r.x, r.b()),
-                rgba(col, 0.48),
-                rgba(col, 0.015),
+                rgba(col, if width > 2. { 0.47 } else { 0.27 }),
+                rgba(col, 0.008),
             )
         {
             unsafe { self.target.FillGeometry(&g, &b, None) }
@@ -426,6 +480,7 @@ impl<'a> Canvas<'a> {
         segments: impl FnOnce() -> Vec<Vec<Point>>,
         area: Rect,
         color: Color,
+        stroke: f32,
         layer: Option<&mut Option<PlotLayer>>,
     ) {
         let lines = std::cell::LazyCell::new(segments);
@@ -440,10 +495,10 @@ impl<'a> Canvas<'a> {
                         &points,
                         rect(area.x - o.x, area.y - o.y, area.w, area.h),
                         color,
-                        2.55,
+                        stroke,
                     );
                 } else {
-                    canvas.graph(s, area, color, 2.55)
+                    canvas.graph(s, area, color, stroke)
                 }
             }
         };
@@ -453,10 +508,21 @@ impl<'a> Canvas<'a> {
         };
         let (mut dpi, mut dy) = (0., 0.);
         unsafe { self.target.GetDpi(&mut dpi, &mut dy) }
-        let r = area.inset(-3.);
+        // Anchor the cached curve to the device grid to avoid filtering it a second
+        // time when the plot origin falls between physical pixels.
+        let px = 96. / dpi;
+        let bounds = area.inset(-3.);
+        let x = (bounds.x / px).floor() * px;
+        let y = (bounds.y / px).floor() * px;
+        let r = rect(
+            x,
+            y,
+            ((bounds.r() - x) / px).ceil() * px,
+            ((bounds.b() - y) / px).ceil() * px,
+        );
         if cache
             .as_ref()
-            .is_none_or(|p| p.rect != r || p.color != color || p.dpi != dpi)
+            .is_none_or(|p| p.rect != area || p.color != color || p.dpi != dpi)
         {
             let mut create = || -> Result<PlotLayer> {
                 let size = D2D_SIZE_F {
@@ -478,7 +544,7 @@ impl<'a> Canvas<'a> {
                     draw(&g, Some(pt(r.x, r.y)));
                     surface.EndDraw(None, None)?;
                     Ok(PlotLayer {
-                        rect: r,
+                        rect: area,
                         color,
                         dpi,
                         image: surface.GetBitmap()?,

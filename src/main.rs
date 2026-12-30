@@ -7,6 +7,8 @@ mod demo;
 mod detect;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+mod failure;
 mod history;
 #[cfg(windows)]
 mod host;
@@ -31,7 +33,10 @@ fn main() {
         return;
     }
     #[cfg(windows)]
+    failure::install();
+    #[cfg(windows)]
     if let Err(err) = host::run() {
+        failure::record(failure::Reason::Windows(err.code().0));
         #[cfg(debug_assertions)]
         eprintln!("AgentPulse: {err}");
         #[cfg(not(debug_assertions))]

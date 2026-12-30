@@ -13,6 +13,9 @@ pub enum Effect {
     Maximize,
     Quit,
     Scrub,
+    CopyPid(u32),
+    CopySearch,
+    Paste,
 }
 
 impl View {
@@ -21,6 +24,8 @@ impl View {
     }
     pub fn apply(&mut self, a: Action, ratio: f32, max_scroll: usize) -> Effect {
         let prev = self.pop.take();
+        self.peek = None;
+        self.notice = None;
         self.searching = false;
         match a {
             Action::Page(page) => self.navigate(page),
@@ -32,6 +37,7 @@ impl View {
             Action::ClosePopup => {}
             Action::Range(span) => self.range(span),
             Action::Live => {
+                self.back = None;
                 if self.pinned.take().is_some() {
                     self.limited = false;
                     if self.page == Page::History {
@@ -93,27 +99,30 @@ impl View {
                     return Effect::Save;
                 }
             }
-            Action::CollapseNav => self.compact_nav = !self.compact_nav,
-            Action::Search => self.searching = true,
+            Action::CollapseNav(collapse) => self.compact_nav = Some(collapse),
+            Action::Inspect(agent) => self.inspect(agent),
+            Action::Search => self.start_search(false),
             Action::Clear => {
                 self.search.clear();
+                self.start_search(false);
                 self.scroll = 0;
+                self.back = None;
             }
             Action::ResetFilters => {
-                self.search.clear();
-                self.scroll = 0;
-                self.filter = Filter::All;
-                if matches!(self.page, Page::Mcp | Page::Diagnostics) {
-                    self.page = if self.pinned.is_some() {
-                        Page::History
-                    } else {
-                        Page::Processes
-                    };
+                self.clear_filters();
+                self.back = None;
+            }
+            Action::Back => self.go_back(),
+            Action::Step(delta) => self.shift(delta),
+            Action::CopyPid(key) => {
+                if self.frame().is_some_and(|f| f.find(key).is_some()) {
+                    return Effect::CopyPid(key.pid);
                 }
             }
             Action::Thumb => return Effect::Scrub,
             Action::Sort(s) => self.sort_by(s),
             Action::Filter(f) => {
+                self.back = None;
                 self.filter = f;
                 self.scroll = 0;
                 if (self.page == Page::Mcp && f != Filter::Mcp)
@@ -133,7 +142,15 @@ impl View {
                 self.show_details = true
             }
             Action::ClosePanel => self.show_details = false,
-            Action::Peak => self.select_peak(),
+            Action::Peak => {
+                if let Some(s) = self.selected {
+                    self.jump_peak(Some(s))
+                } else {
+                    self.notice = Some(crate::view::Notice::NoReading)
+                }
+            }
+            Action::RowPeak(s) => self.jump_peak(Some(s)),
+            Action::TotalPeak => self.jump_peak(None),
             Action::Demo => {
                 if self.demo.is_none() && self.history.len() > 1 && prev != Some(Pop::ConfirmDemo) {
                     self.pop = Some(Pop::ConfirmDemo);
@@ -151,38 +168,92 @@ impl View {
             return;
         }
         if c == '\u{8}' {
-            self.search.pop();
-        } else if !c.is_control() && self.search.chars().count() < 80 {
-            self.search.push(c)
+            self.edit_key(8, false);
+        } else if !c.is_control() {
+            self.replace_search(c.encode_utf8(&mut [0; 4]));
         }
-        self.scroll = 0;
     }
     pub fn key(&mut self, k: u16, ctrl: bool, max_scroll: usize) -> Effect {
+        self.key_mod(k, ctrl, false, max_scroll)
+    }
+    pub fn key_mod(&mut self, k: u16, ctrl: bool, shift: bool, max_scroll: usize) -> Effect {
+        self.peek = None;
+        self.notice = None;
         let act = match (ctrl, k) {
             (_, 27) => {
-                if self.pop.take().is_none() {
+                if self.pop.take().is_some() {
+                    return Effect::None;
+                }
+                if self.searching || (self.back.is_none() && !self.search.is_empty()) {
                     self.search.clear();
+                    self.edit = Default::default();
                     self.searching = false;
                     self.scroll = 0;
+                } else if self.back.is_some() {
+                    self.go_back()
+                } else if self.filter != Filter::All {
+                    self.clear_filters()
+                } else if self.pinned.is_some() {
+                    return self.apply(Action::Live, 0., max_scroll);
                 }
                 return Effect::None;
             }
             (_, 13) if self.pop == Some(Pop::ConfirmDemo) => Action::Demo,
             (_, 13) if self.pop == Some(Pop::ConfirmLabels) => Action::Labels,
-            (_, 13) => {
-                self.searching = false;
+            _ if matches!(self.pop, Some(Pop::ConfirmDemo | Pop::ConfirmLabels)) => {
                 return Effect::None;
             }
-            (true, 0x4b) => Action::Search,
+            (true, 0x4b | 0x46) => {
+                self.pop = None;
+                self.start_search(true);
+                return Effect::None;
+            }
             (true, 0x54) => Action::Popup(Pop::Theme),
             (true, 0x44) => Action::Demo,
             (true, 0x4c) => Action::Language,
+            _ if self.pop.is_some() => return Effect::None,
             (true, 0x41) if self.searching => {
-                self.search.clear();
-                self.scroll = 0;
+                self.start_search(true);
                 return Effect::None;
             }
-            _ if self.pop.is_some() || self.searching => return Effect::None,
+            (true, 0x56) if self.searching => return Effect::Paste,
+            (true, 0x43) => {
+                if self.searching {
+                    if !self.edit.range().is_empty() {
+                        return Effect::CopySearch;
+                    }
+                } else if let Some(crate::model::Selection::Pid(k)) = self.selected {
+                    return self.apply(Action::CopyPid(k), 0., max_scroll);
+                }
+                return Effect::None;
+            }
+            (_, 0x26 | 0x28) => {
+                self.move_row(if k == 0x26 { -1 } else { 1 });
+                return Effect::None;
+            }
+            (_, 13) if self.searching => {
+                self.locate_result();
+                return Effect::None;
+            }
+            _ if self.searching => {
+                // Backspace arrives through WM_CHAR, including key repeats.
+                if k != 8 {
+                    self.edit_key(k, shift);
+                }
+                return Effect::None;
+            }
+            (_, 13) => {
+                if let Some(s) = self.selected {
+                    self.show_details = true;
+                    if self.rows().iter().any(|r| r.sel == s && r.branches) {
+                        self.toggle(s);
+                    }
+                    self.reveal = true;
+                }
+                return Effect::None;
+            }
+            (false, 8) => Action::Back,
+            (true, 0x50) => Action::TotalPeak,
             (false, 0x20) => Action::Live,
             (false, 0x50) => Action::Peak,
             (_, 0x25 | 0x27) => {
@@ -194,6 +265,7 @@ impl View {
                 return Effect::None;
             }
             (_, 0x23) => {
+                self.back = None;
                 self.pinned = None;
                 self.limited = false;
                 if self.page == Page::History {
@@ -221,6 +293,61 @@ mod tests {
     };
     fn demo_view() -> View {
         View::new(Preferences::default(), load_themes(false), true)
+    }
+    #[test]
+    fn inspecting_a_chart_keeps_the_snapshot_and_only_resets_conflicting_filters() {
+        let mut v = demo_view();
+        let pinned = v.pinned;
+        v.search = "playwright".into();
+        v.show_details = false;
+        v.apply(Action::Inspect(Agent::Codex), 0., 0);
+        assert!(v.show_details);
+        assert_eq!(v.selected, Some(Selection::Group(Agent::Codex)));
+        assert_eq!(v.search, "playwright");
+        v.apply(Action::Inspect(Agent::Claude), 0., 0);
+        assert!(v.search.is_empty());
+        assert_eq!(v.selected, Some(Selection::Group(Agent::Claude)));
+        assert_eq!(v.rows()[v.scroll].sel, v.selected.unwrap());
+        assert_eq!(v.pinned, pinned);
+        v.apply(Action::Page(Page::Diagnostics), 0., 0);
+        let missing = AGENTS
+            .into_iter()
+            .find(|&a| !v.rows().iter().any(|r| r.agent == a))
+            .unwrap();
+        v.apply(Action::Inspect(missing), 0., 0);
+        assert_eq!(v.page, Page::History);
+        assert_eq!(v.filter, Filter::All);
+        assert_eq!(v.pinned, pinned);
+    }
+    #[test]
+    fn timeline_hover_is_read_only_and_clearable() {
+        let mut v = demo_view();
+        let old = (v.pinned, v.selected, v.page);
+        v.peek = Some(0.37);
+        let tick = v.at_ratio(v.peek.unwrap()).unwrap().tick;
+        assert_ne!(tick, v.frame().unwrap().tick);
+        assert_eq!((v.pinned, v.selected, v.page), old);
+        v.apply(Action::Pin, 0.37, 0);
+        assert_eq!(v.frame().unwrap().tick, tick);
+        assert!(v.peek.is_none());
+        v.peek = Some(0.8);
+        v.key(0x27, false, 0);
+        assert!(v.peek.is_none());
+        assert_eq!(v.at_ratio(-1.).unwrap().tick, v.domain().0);
+        assert_eq!(v.at_ratio(2.).unwrap().tick, v.domain().1);
+        v.switch_source();
+        assert!(v.at_ratio(0.5).is_none());
+    }
+    #[test]
+    fn tree_guides_track_ancestors_through_nested_children() {
+        let mut v = demo_view();
+        v.toggle(Selection::Pid(Demo::play()));
+        let rows = v.rows();
+        let children = rows.iter().filter(|r| r.depth == 2).collect::<Vec<_>>();
+        assert_eq!(children.len(), 8);
+        assert_eq!(children[0].guides, 0b11);
+        assert_eq!(children.last().unwrap().guides, 0b01);
+        assert_eq!(rows.iter().rfind(|r| r.depth == 1).unwrap().guides, 0);
     }
     #[test]
     fn navigation_search_and_peak() {

@@ -2,6 +2,7 @@
 //! remains hidden. No command line, path, PID or process name goes in the report.
 use super::*;
 use crate::{
+    model::{Agent, Selection},
     sampler,
     view::{Page, Pop, Sort},
 };
@@ -101,6 +102,14 @@ fn interactions(hwnd: HWND, report: &mut String) -> Result<()> {
         state(|a| a.view.pinned.is_some_and(|(t, _)| t > 3_420_000)) == Some(true),
         "scrub",
     )?;
+    let slowest = us.iter().enumerate().max_by_key(|(_, n)| *n).unwrap().0;
+    writeln!(
+        report,
+        "first drag {} us, slowest drag #{}",
+        us[0],
+        slowest + 1
+    )
+    .unwrap();
     us.sort_unstable();
     writeln!(
         report,
@@ -137,6 +146,129 @@ fn interactions(hwnd: HWND, report: &mut String) -> Result<()> {
         require(state(|a| a.view.scroll > 0) == Some(true), "scrollbar")?;
     }
     writeln!(report, "drag and peak ok").unwrap();
+    let before = state(|a| (a.view.pinned, a.view.selected));
+    dispatch(hwnd, WM_MOUSEMOVE, WPARAM(0), at(0.4));
+    paint(hwnd)?;
+    require(
+        state(|a| a.view.peek.is_some()) == Some(true)
+            && state(|a| (a.view.pinned, a.view.selected)) == before,
+        "non-destructive chart preview",
+    )?;
+    dispatch(hwnd, WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+    require(
+        state(|a| a.view.peek.is_none()) == Some(true),
+        "clear preview",
+    )?;
+    for agent in [Agent::Codex, Agent::Claude, Agent::Cursor, Agent::OpenCode] {
+        click(hwnd, Action::Inspect(agent))?;
+        require(
+            state(|a| a.view.selected) == Some(Some(Selection::Group(agent))),
+            "memory ring selection",
+        )?;
+    }
+    let compact = state(|a| a.surface.hits.center(Action::CollapseNav(false)).is_some()).unwrap();
+    click(hwnd, Action::CollapseNav(!compact))?;
+    click(hwnd, Action::CollapseNav(compact))?;
+    require(
+        state(|a| a.view.compact_nav) == Some(Some(compact)),
+        "restore sidebar",
+    )?;
+    writeln!(report, "hover, ring and sidebar ok").unwrap();
+    // A press is reversible until its release, including the exit control.
+    let quit = state(|a| {
+        a.surface
+            .hits
+            .center(Action::Close)
+            .map(|p| position(p.x, p.y, a.surface.scale))
+    })
+    .flatten()
+    .ok_or_else(|| Error::new(E_FAIL, HSTRING::from("close hit")))?;
+    dispatch(hwnd, WM_LBUTTONDOWN, WPARAM(1), quit);
+    require(
+        state(|a| a.view.pressed) == Some(Some(Action::Close)),
+        "close armed",
+    )?;
+    dispatch(hwnd, WM_MOUSEMOVE, WPARAM(1), at(0.32));
+    dispatch(hwnd, WM_LBUTTONUP, WPARAM(0), at(0.32));
+    require(
+        state(|a| a.view.pressed.is_none()) == Some(true),
+        "release away cancels",
+    )?;
+    paint(hwnd)?;
+    click(hwnd, Action::Page(Page::Processes))?;
+    click(hwnd, Action::TotalPeak)?;
+    require(
+        state(|a| a.view.selected) == Some(Some(Selection::Pid(crate::demo::Demo::play()))),
+        "top process at peak",
+    )?;
+    click(hwnd, Action::Step(-1))?;
+    require(
+        state(|a| a.view.frame().unwrap().tick) == Some(crate::demo::PEAK - 1000),
+        "step previous",
+    )?;
+    click(hwnd, Action::Back)?;
+    require(
+        state(|a| a.view.pinned.is_none()) == Some(true),
+        "return live",
+    )?;
+    click(hwnd, Action::Search)?;
+    for c in "18420".encode_utf16() {
+        dispatch(hwnd, WM_CHAR, WPARAM(c as usize), LPARAM(0));
+    }
+    paint(hwnd)?;
+    dispatch(hwnd, WM_KEYDOWN, WPARAM(13), LPARAM(0));
+    paint(hwnd)?;
+    require(
+        state(|a| {
+            a.view.search.is_empty()
+                && a.view.selected == Some(Selection::Pid(crate::demo::Demo::play()))
+        }) == Some(true),
+        "find and reveal PID",
+    )?;
+    click(hwnd, Action::Back)?;
+    require(
+        state(|a| a.view.search == "18420" && a.view.searching) == Some(true),
+        "restore search",
+    )?;
+    dispatch(hwnd, WM_KEYDOWN, WPARAM(27), LPARAM(0));
+    paint(hwnd)?;
+    let original = state(|a| a.view.current);
+    click(hwnd, Action::Popup(Pop::Theme))?;
+    dispatch(hwnd, WM_KEYDOWN, WPARAM(0x28), LPARAM(0));
+    paint(hwnd)?;
+    require(
+        state(|a| matches!(a.surface.hover, Some(Action::Theme(_)))) == Some(true),
+        "theme keyboard preview",
+    )?;
+    dispatch(hwnd, WM_KEYDOWN, WPARAM(27), LPARAM(0));
+    paint(hwnd)?;
+    require(
+        state(|a| a.view.current) == original && state(|a| a.view.pop.is_none()) == Some(true),
+        "theme cancel",
+    )?;
+    let scroll = state(|a| {
+        let r = a.surface.hits.plot;
+        a.scroll(
+            (r.cx() * a.surface.scale) as i32,
+            (r.cy() * a.surface.scale) as i32,
+            120,
+        )
+    });
+    require(
+        scroll == Some(true) && state(|a| a.view.span) == Some(900_000),
+        "timeline wheel zoom",
+    )?;
+    paint(hwnd)?;
+    click(hwnd, Action::Back)?;
+    require(
+        state(|a| a.view.span == 3_600_000 && a.view.pinned.is_none()) == Some(true),
+        "wheel undo",
+    )?;
+    writeln!(
+        report,
+        "release cancel, global peak, step, reveal, restore, theme preview and wheel ok"
+    )
+    .unwrap();
     Ok(())
 }
 fn own() -> (u64, u32, u64) {

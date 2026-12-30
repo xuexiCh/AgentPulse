@@ -83,7 +83,7 @@ impl History {
                     Some(s) => f.usage(s)?,
                     None => f.total,
                 };
-                (v.cpu_count > 0).then_some((v.cpu, f.tick))
+                (v.cpu_count > 0 && !f.error).then_some((v.cpu, f.tick))
             })
             .max()
             .map(|(_, t)| t)

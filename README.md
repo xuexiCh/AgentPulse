@@ -1,6 +1,6 @@
 # AgentPulse
 
-[简体中文](README.zh-CN.md) · **English** · [Windows x64 preview](https://github.com/xuexiCh/AgentPulse/releases/tag/v0.1.1) · [MIT](LICENSE)
+[简体中文](README.zh-CN.md) · **English** · [Windows x64 preview](https://github.com/xuexiCh/AgentPulse/releases/tag/v0.1.2) · [MIT](LICENSE)
 
 **Which coding agent made your laptop fan spin up?** Drag back to the spike and see the process tree, CPU use and private working set at that second. AgentPulse runs locally on Windows and recognizes Codex, Claude Code, Cursor and OpenCode.
 
@@ -10,9 +10,9 @@
 
 ## Try it in a minute
 
-1. [Download the portable ZIP](https://github.com/xuexiCh/AgentPulse/releases/download/v0.1.1/AgentPulse-v0.1.1-windows-x64.zip) and extract it. The preview is unsigned. Use an up-to-date x64 Windows 11 installation. No installer, account, administrator rights or API key is required.
+1. [Download the portable ZIP](https://github.com/xuexiCh/AgentPulse/releases/download/v0.1.2/AgentPulse-v0.1.2-windows-x64.zip) and extract it. The preview is unsigned. Use an up-to-date x64 Windows 11 installation. No installer, account, administrator rights or API key is required.
 2. Open `AgentPulse.exe` to start monitoring. The first reading establishes a CPU baseline. Open a supported agent if the list is empty.
-3. Drag the CPU chart or an activity lane. Pick a process and press **P** to find its busiest sample in the displayed range. **Space** returns to live data. Collection continues while you inspect the past.
+3. Click **Peak** on the CPU card to see the busiest process when total agent CPU peaked. Hover over the chart for a reading, drag to inspect a snapshot, or use the wheel to zoom around the pointer. Click **Back** to undo a jump or **Go live** to resume the live view. Sampling continues during review.
 4. Minimize to keep collecting in the notification area. Click the tray icon to restore, or right-click to quit. Closing the window exits the app and clears its history.
 
 To explore the sample incident without reading running processes, use `.\AgentPulse.exe --demo`. The header and footer mark simulated data. Changing between demo and live starts a fresh timeline.
@@ -31,15 +31,21 @@ Detection starts from recognized executable names and follows local Windows desc
 
 | Control | Action |
 | --- | --- |
-| Ctrl K / Esc | Search names, PIDs or project labels / dismiss or clear |
+| Ctrl K or Ctrl F | Search by name, PID or project label. Paste a PID with Ctrl V. |
+| ↑ / ↓ / Enter | Choose a match and reveal it in the process tree. Enter also toggles a selected branch. |
+| Esc | Close a menu, clear a search or return to the view before a jump |
+| Ctrl P / P | Find the overall CPU peak or the peak for the selected row. Clicking a row's trend also finds its peak. |
+| Ctrl C | Copy the selected process ID outside the search box. You can also click its PID in Details. |
 | Space / ← / → | Pause the view or go live / move by one sample |
-| Home / End / P | Start of visible range / live / peak of selected row |
-| Ctrl T / Ctrl L | Choose a theme / switch English and Simplified Chinese |
+| Home / End | Start of the visible range / live |
+| Ctrl T / Ctrl L | Preview themes with the mouse or arrow keys, then click or press Enter to apply / switch languages |
 | Ctrl D / F1 | Toggle demo data / keyboard help |
 
 The app has no telemetry or cloud service. Process history stays in memory. By default it reads the local process list and asks Windows Management Instrumentation (WMI) for command lines of newly seen agent and interpreter candidates. It discards raw arguments after classification. A project label is the final folder component of a supported working-directory argument. **Treat live screenshots as private.**
 
 Start with `--no-labels` to skip WMI command-line reads for the entire run, or disable label detection in Settings. This reduces MCP and project identification. `--tray` starts minimized. `--lang en` and `--lang zh` set the UI language. Software Direct2D is the default. `--gpu` lets Windows choose an accelerated target with a software fallback.
+
+If startup fails, drawing fails after retries, or a Rust panic occurs, AgentPulse tries to save a short report to `%LOCALAPPDATA%\AgentPulse\last-failure.txt`. It contains the version, time and a Windows error code or a source filename and line when available. It replaces the previous report and stays on your PC. An external termination may leave no report.
 
 ## Themes
 
